@@ -1,0 +1,523 @@
+# AGENTS.md
+
+HaemaLink is a four-folder app with no root-level build. Run all commands from `frontend/`, `backend/`, `mcp-server/`, or `agent-service/`. The root is not a git repo (no `.git`), so don't rely on git history or branch tooling.
+
+## Commands
+
+Frontend (`cd frontend`) — React 19 + Vite 8, plain JSX (no TypeScript):
+
+- `npm.cmd install` — install deps (`node_modules` is already present locally)
+- `npm.cmd run dev` — Vite on `http://localhost:5173`, proxies `/api` → `http://localhost:8080`, `/api/agent` → `http://127.0.0.1:8082`
+- `npm.cmd run build` — production build into `dist/`
+- `npm.cmd test` — run comprehensive frontend test suite with Node's native test runner (`node:test`)
+- `npm.cmd run lint` — **currently fails on 4 pre-existing errors**: unused `Info` imports in `BloodRequestPage.jsx` and `DonorRegisterPage.jsx`, unused `RefreshCw` in `DonorRegisterPage.jsx`, and `no-useless-assignment` in `services/api.js`. Don't report these as new regressions.
+- On this machine PowerShell blocks `npm.ps1`; use `npm.cmd`.
+
+Backend (`cd backend`) — Spring Boot 4.2.0, Java 21 target, Maven wrapper:
+
+- `.\mvnw.cmd spring-boot:run` — API on `http://localhost:8080`
+- `.\mvnw.cmd test` — full suite
+- `.\mvnw.cmd test -Dtest=ApiControllerTest#testHealthEndpoint` — single test
+- `.\mvnw.cmd -q compile` — compile only
+
+MCP Server (`cd mcp-server`) — Node.js >= 20 LTS (Active: v26.13.1), TypeScript, Model Context Protocol (MCP) SDK:
+
+- `npm.cmd install` — install dependencies
+- `npm.cmd run build` — compile TypeScript into `dist/`
+- `npm.cmd start` — start official Streamable HTTP server on port 8081 (`http://localhost:8081/mcp`)
+- `npm.cmd start -- --stdio` — start in stdio mode for CLI / local IDE agent integration
+- `npm.cmd run dev` — development mode with hot-reloading (`tsx watch`)
+- `npm.cmd test` — run comprehensive test suite with Node's native test runner (`node:test`)
+- On this machine PowerShell blocks `npm.ps1`; use `npm.cmd`.
+
+Agent Service (`cd agent-service`) — Node.js >= 20 LTS (Active: v26.13.1), TypeScript, Model Context Protocol (MCP) Client SDK:
+
+- `npm.cmd install` — install dependencies
+- `npm.cmd run build` — compile TypeScript into `dist/`
+- `npm.cmd start` — start Agent HTTP service on port 8082 (`http://127.0.0.1:8082`)
+- `npm.cmd run dev` — development mode with hot-reloading (`tsx watch`)
+- `npm.cmd test` — run comprehensive test suite with Node's native test runner (`node:test`)
+- On this machine PowerShell blocks `npm.ps1`; use `npm.cmd`.
+
+## Backend notes
+
+- Requires a running MySQL with database `haemalink`. Datasource credentials are configured via environment variable `SPRING_DATASOURCE_PASSWORD` (with optional `SPRING_DATASOURCE_URL` and `SPRING_DATASOURCE_USERNAME`). Testing profile in `src/test/resources/application.properties` supplies credentials for automated test execution. `spring.jpa.hibernate.ddl-auto=validate` enforces strict schema validation against Flyway migrations; Hibernate never alters or modifies tables directly. Flyway database migrations (`V1`..`V9`) manage all schema creation and updates as the single source of truth.
+- Tests are `@SpringBootTest` against that same real MySQL DB — no H2, no rollback. `ApiControllerTest` inserts donor/request rows. Prefer focused tests to avoid polluting data. `HospitalControllerTest`, `DashboardControllerTest`, and `DonorDuplicateEmailTest` are `@Transactional`, so their rows roll back.
+- Flow is controller → service → repository, DTOs in `dto/`, JPA entities in `model/`.
+- Success envelope is `ApiResponse{success, message, data}`. Validation errors bypass it and return `{success:false, message, errors:{field: message}}` from `GlobalExceptionHandler`; `frontend/src/services/api.js` maps that to `err.fieldErrors`. Keep both shapes when adding endpoints.
+- Route aliases exist: donor POST accepts `/api/donors` and `/api/donors/register`; requests accept `/api/requests`, `/api/blood-requests`, and `/create` suffixes.
+- Donor emails are unique and normalized to lowercase before saving; duplicate submissions return `400` with an "already registered" message. The `donors` table uses the `uk_donors_email` unique constraint. Existing databases created before this constraint need `ALTER TABLE donors ADD CONSTRAINT uk_donors_email UNIQUE (email);` once, because `ddl-auto=update` does not add unique constraints to existing columns.
+- Hospital registration lives in the `hospitals` table and is keyed by the unique `regNumber` (license number); duplicate submissions return `400` with an "already registered" message. Newly registered hospitals default to `PENDING` status. Public `GET /api/hospitals` returns only `APPROVED` hospitals ordered newest first. Privileged administrators view all statuses (or filter by status) via `GET /api/admin/hospitals`.
+- `GET /api/dashboard/stats` returns live counts from `donors`, `blood_requests`, and `hospitals`: total donors, total requests, total hospitals, pending requests, fulfilled requests, plus critical requests. Pending means the status does not contain "Fulfilled"; fulfilled means it does; critical means priority contains "CRITICAL". It also returns `eligibleDonors` (approved + available) and `pendingVerificationDonors`.
+- Doctor medical verification: `doctors` and `donor_verification_events` tables, plus `donors.medical_status` (default `UNVERIFIED`). Nothing auto-approves a donor — the status only changes when a `VERIFIED` doctor records an explicit decision. Apply `backend/src/main/resources/db/migration/phase1_doctor_verification.sql` once per database; it is idempotent, but `ddl-auto=update` will not add its indexes or foreign keys.
+- `GET /api/donors` and `GET /api/donors/{id}` return `DonorPublicDto`, and `GET /api/donors/eligible` returns only `APPROVED` + `Available Now` donors. All three omit email, phone, medical notes and reviewer details. `POST /api/donors` returns `DonorRegistrationResponseDto`, which also omits email/phone.
+- Every route under `/api/doctors/**` and `/api/admin/**` requires the `X-Admin-Key` header, read only from the `HAEMALINK_ADMIN_KEY` environment variable. When it is unset the endpoints return `403`. This is a temporary bridge until Spring Security, individual administrator identity, and real doctor authentication exist in Phase 4.
+- **Phase 3 Super Admin Backend Modules**:
+  - `phase3_admin_dashboard.sql`: Idempotent migration adding `hospitals.status` (`PENDING`, `APPROVED`, `REJECTED`, `SUSPENDED` - defaults to `PENDING`), `reviewed_at`, `reviewer_notes`, `admin_audit_logs` (immutable append-only table), and `platform_settings` (operational toggles).
+  - Hospital Governance (`/api/admin/hospitals/**`): Hospitals start as `PENDING`. Review strictly verifies genuine registration and license details before approval, rejection, or suspension.
+  - Doctor Governance (`/api/admin/doctors/**`): Full administrative review across statuses, with verify, suspend, and reinstate operations generating audit logs.
+  - Donor Governance (`/api/admin/donors/**`): Donor contact details (phone, email) remain masked by default (`AdminDonorDetailDto`). Authorized reveals (`POST /{id}/reveal-contact`) unmask details and strictly generate an append-only audit record documenting the operator name and clinical justification.
+  - Request Triage (`/api/admin/requests/**`): Administrative status (`Active Matching`, `Fulfilled`, `Cancelled`) and priority escalation controls.
+  - Operational Settings (`/api/admin/settings/**`): Live configuration of broadcast modes, registration gates, and maintenance states.
+  - Audit Trail (`/api/admin/audit-logs/**`): Chronological, immutable query interface for all administrative actions.
+  - Reports & Analytics Backend (`/api/admin/analytics/**`): Strictly read-only aggregated analytics using database-level `COUNT`, `SUM`, and `GROUP BY` queries. Endpoints provide live distributions for donors (total, approved, unverified, deferred, rejected, blood group distribution, city distribution, availability breakdown), emergency blood requests (total, fulfilled, pending, critical, cancelled, units required, status breakdown, blood group breakdown), hospital verification status counts and facility types, and doctor verification counts and specializations. Supports optional `startDate` and `endDate` date-range filters across `registeredAt` and `createdAt`. Gated by `X-Admin-Key`; never exposes personal contact details or private medical notes.
+  - Blood Bank Inventory Backend (`/api/admin/inventory/**` and `/api/inventory/**`): Linked to accredited hospitals (`blood_inventories` table, `phase3_blood_bank_inventory.sql`). Tracks blood group (`A+`, `A-`, `B+`, `B-`, `AB+`, `AB-`, `O+`, `O-`), component types (`WHOLE_BLOOD`, `PRBC`, `PLATELETS`, `PLASMA`), available units, collection date, expiry date, and status (`AVAILABLE`, `RESERVED`, `EXPIRED`, `TRANSFUSED`, `DISCARDED`). Only `APPROVED` hospitals may manage inventory; `PENDING`, `REJECTED`, or `SUSPENDED` hospitals are blocked with 403 Forbidden. Negative units, invalid blood groups/components, and expiry dates earlier than collection dates are strictly rejected (400 Bad Request). Expired batches automatically transition to `EXPIRED` status and are excluded from available counts. Creation, status changes, discards, and stock adjustments generate immutable records in `admin_audit_logs`. Low-stock (threshold-based) and expiry warning alerts are computed on database queries. Emergency blood request creation strictly NEVER automatically deducts inventory; deductions require explicit, authorized workflows. Administrative routes are protected by `X-Admin-Key`; public routes (`/api/inventory/public-summary`, `/api/inventory/hospitals/{hospitalReferenceId}`) expose only aggregated clinical availability without patient or donor PII.
+- **Phase 4.1 Security Core & User Service Architecture**:
+  - `phase4_auth_schema.sql`: Safe idempotent migration adding `roles` (`ROLE_DONOR`, `ROLE_DOCTOR`, `ROLE_HOSPITAL`, `ROLE_ADMIN`), `users` (`password_hash`, `is_enabled`, `is_locked`, `password_change_required`, `failed_login_attempts`), `user_roles`, `refresh_tokens` (`token_hash`, `family_id`, `expires_at`, `is_revoked`, `replaced_by_hash`), and nullable `user_id` foreign keys on `donors`, `doctors`, and `hospitals`.
+  - **Zero Passwords in SQL**: Migration script strictly contains zero plain or default passwords.
+  - **Stateless Authentication Architecture**: Spring Security with `BCryptPasswordEncoder(12)`, short-lived HMAC-SHA256 JWT access tokens (15 minutes), and SHA-256 hashed refresh tokens with family tracking.
+  - **Token Rotation & Reuse Detection**: Refresh requests rotate tokens atomically (`isRevoked = true`, `replacedByHash`). If an already-revoked refresh token is presented, reuse detection immediately revokes the entire token family (`TokenReuseException`).
+  - **Secure Cookie Management**: Refresh tokens are transmitted via `HttpOnly` cookies (`haemalink_refresh_token`) scoped to `/api/auth` with configurable `SameSite` (`Lax`/`Strict`) and `Secure` flags.
+  - **Account Protection**: Accounts automatically lock after 5 consecutive failed login attempts (`AccountLockedException`). Disabled accounts are blocked (`AccountDisabledException`).
+  - **Super Admin One-Time Bootstrap**: Managed by `AdminBootstrapService`. Reads `HAEMALINK_BOOTSTRAP_ADMIN_PASSWORD` (with optional username and email) on startup. If no admin exists, bootstraps the initial admin with `passwordChangeRequired = true`. Alternatively accessible via one-time API `POST /api/auth/bootstrap-admin`. Once an admin user exists, repeated bootstrap attempts are permanently rejected.
+  - **Preservation of Existing Data & Zero Auto-Linking**: Pre-existing donor, doctor, and hospital records remain unlinked (`user_id = NULL`). No unverified legacy records are claimed automatically based on matching email. Donor authentication is decoupled from medical eligibility: donors can authenticate while medical status remains `UNVERIFIED`.
+  - **Backward Compatibility & Admin Bridge**: `AdminKeyInterceptor` and `HAEMALINK_ADMIN_KEY` remain fully operational for `/api/admin/**` and `/api/doctors/**`. Public endpoints (`/api/donors/**`, `/api/hospitals/**`, `/api/requests/**`, `/api/inventory/public-summary`, `/api/dashboard/**`, `/api/health`) remain accessible without requiring JWT.
+  - **Environment Variables**:
+    - `HAEMALINK_JWT_SECRET`: Secret key for HMAC-SHA256 signing (minimum 32 bytes).
+    - `HAEMALINK_BOOTSTRAP_SECRET`: Mandatory one-time secret key required to invoke `POST /api/auth/bootstrap-admin` via the `X-Bootstrap-Secret` request header.
+    - `HAEMALINK_BOOTSTRAP_ADMIN_PASSWORD`: Optional initial Super Admin password for automatic startup bootstrap.
+    - `HAEMALINK_BOOTSTRAP_ADMIN_USERNAME`: Optional initial Super Admin username (default `admin`).
+    - `HAEMALINK_BOOTSTRAP_ADMIN_EMAIL`: Optional initial Super Admin email (default `admin@haemalink.org`).
+    - `HAEMALINK_ADMIN_KEY`: Pre-existing administrative key header secret for Phase 3 endpoints.
+  - **Automated Verification Suite**: 105 automated backend unit, web, governance, and real MySQL integration tests passing (100% success rate across token hashing, JWT validation & tamper rejection, startup secret enforcement, BCrypt strength 12, account lockout, refresh token rotation, token reuse detection, live MySQL database-level pessimistic row locking (SELECT ... FOR UPDATE on ROLE_ADMIN) serializing concurrent admin bootstrap across independent connections, multi-role server-side passwordChangeRequired enforcement, CSRF origin/referer & custom header verification, pure HttpOnly Strict refresh cookie management, role-based admin JWT authorization, admin key removal verification on /api/admin/**, doctor bridge retention on /api/doctors/**, actor_user_id audit attribution, and regression checks). Frontend has no test runner configured; production build compiles cleanly in ~400ms.
+- **Phase 4.2 Super Admin Authentication & Admin Dashboard Migration (Hardened)**:
+  - **Strict Admin Authorization Architecture**: `X-Admin-Key` fallback authorization is permanently removed from `/api/admin/**`. Every admin endpoint strictly requires Spring Security authentication with `ROLE_ADMIN` via short-lived JWT access tokens. Missing or invalid tokens return `401 Unauthorized` with structured JSON envelopes; non-admin roles (`ROLE_DONOR`, `ROLE_DOCTOR`, `ROLE_HOSPITAL`) return `403 Forbidden`.
+  - **Doctor Verification Bridge Preserved**: `AdminKeyConfig` and `AdminKeyInterceptor` apply exclusively to `/api/doctors` and `/api/doctors/**`, preserving clinician verification workflows until Phase 4.3 without exposing administrative modules.
+  - **Dedicated Audit Identity Column (`actor_user_id`)**: `phase4_2_audit_actor.sql` adds nullable `actor_user_id BIGINT` to `admin_audit_logs` with index and foreign key referencing `users(id)` ON DELETE SET NULL. All historical audit records are preserved intact (`actor_user_id = NULL`). `AdminAuditService.recordAction` resolves `actor_user_id` and operator display name directly from `SecurityContextHolder`, rejecting and ignoring any client-supplied operator identities for authenticated admin operations.
+  - **In-Memory JWT & Secure Session Restoration**: `api.js` and `AuthContext.jsx` manage JWT access tokens strictly in React memory (`inMemoryAccessToken`). Neither access tokens nor refresh tokens are ever written to `localStorage` or `sessionStorage`. Browser automatically transmits the `HttpOnly` cookie (`haemalink_refresh_token`) to `/api/auth/refresh` on application load for seamless silent session restoration.
+  - **Super Admin Portal & Password Change Flow**: `LoginPage.jsx` connects to `POST /api/auth/login`. When `passwordChangeRequired = true` (e.g. initial bootstrapped Super Admin), the user is immediately routed to change their password via `POST /api/auth/change-password` before accessing governance functions.
+  - **Admin Dashboard Protection & Tab Preservation**: `AdminDashboardPage.jsx` checks `currentUser` and `isSuperAdmin()`. Developer-key bypass toggle is permanently removed from normal Super Admin dashboard access. All nine governance modules (`overview`, `hospitals`, `doctors`, `donors`, `requests`, `inventory`, `audit-logs`, `settings`, `analytics`) fetch data seamlessly using the in-memory JWT without manual key input. Dedicated views handle session loading, 403 Forbidden (non-admin accounts), and password-reset requirements.
+- **Phase 4.3 Doctor Portal Authentication & Clinical Verification Migration**:
+  - **Shared `X-Admin-Key` Permanently Removed**: The temporary admin-key bridge on `/api/doctors/**` is completely retired. All doctor portal routes strictly require Spring Security authentication with `ROLE_DOCTOR` via short-lived JWT access tokens. Missing/invalid tokens return `401 Unauthorized`; non-doctor roles (`ROLE_DONOR`, `ROLE_HOSPITAL`, `ROLE_ADMIN` without clinician role) return `403 Forbidden`.
+  - **Database Migration (`phase4_3_doctor_auth.sql`)**: Adds `actor_user_id BIGINT NULL` with index `idx_dve_actor_user` and foreign key constraint `fk_dve_actor_user` referencing `users(id)` ON DELETE SET NULL to `donor_verification_events`. All historical verification records remain intact (`actor_user_id = NULL`).
+  - **Individual Clinician Authentication & Secure Record Linking**:
+    - Clinicians log in via `POST /api/auth/login` using in-memory JWTs and HttpOnly refresh cookies.
+    - Doctor account registration via `POST /api/doctors/register` (and `/api/auth/register-doctor`) creates a `User` account with `ROLE_DOCTOR` and linked `Doctor` profile defaulting to `PENDING` status.
+    - Zero auto-linking: Existing unlinked doctor records are never claimed automatically by email/name. Explicit linking via `POST /api/doctors/link-account` strictly verifies official medical credentials (`doctorReferenceId`, `regNumber`, `email`, `phone`). One user links at most one doctor record, and one doctor record can be linked to at most one user account.
+  - **Clinical Review Governance & Attribution**:
+    - Clinicians must be both authenticated (`ROLE_DOCTOR`) and medically accredited (`DoctorStatus.VERIFIED`) by Super Admin to view the verification queue (`GET /api/doctors/verification-queue`) or submit donor eligibility decisions (`POST /api/doctors/{doctorRef}/donors/{donorRef}/verification` or `POST /api/doctors/donors/{donorRef}/verification`).
+    - Clinician identity is derived strictly from backend `UserPrincipal`. Cross-doctor spoofing attempts where path `doctorReferenceId` does not match the authenticated clinician are rejected with 403 Forbidden.
+    - Decisions (`APPROVED`, `REJECTED`, `DEFERRED`) record both the linked `doctorId` and the authenticated doctor's `actor_user_id` in `donor_verification_events` and append an immutable event in `admin_audit_logs`.
+  - **Phase 4.4 Hospital Portal Authentication & Migration**:
+    - **Hospital Security Architecture**: Enforces `ROLE_HOSPITAL` across all institutional portal endpoints (`/api/hospital/**`). Strictly requires Spring Security JWT authentication; missing or invalid tokens return `401 Unauthorized`; non-hospital roles (`ROLE_DONOR`, `ROLE_DOCTOR`, `ROLE_ADMIN` without hospital role) return `403 Forbidden`. Shared `X-Admin-Key` cannot authorize hospital operations.
+    - **Database Migration (`phase4_4_hospital_auth.sql`)**: Additive idempotent migration ensuring `ROLE_HOSPITAL` exists in `roles`, adding `hospital_id BIGINT NULL` (with FK `fk_blood_req_hospital` to `hospitals(id)`) and `actor_user_id BIGINT NULL` (with FK `fk_blood_req_actor_user` to `users(id)`) to `blood_requests`, and `actor_user_id BIGINT NULL` (with FK `fk_blood_inv_actor_user` to `users(id)`) to `blood_inventories`. All historical records remain intact.
+    - **Institutional Registration & Strict Account Linking**:
+      - Hospital account registration via `POST /api/hospital/register` and `POST /api/auth/register-hospital` creates a `User` account with `ROLE_HOSPITAL` and linked `Hospital` record defaulting to `PENDING` status.
+      - Zero auto-linking: Existing unlinked hospital records are never claimed automatically by email or name. Explicit linking via `POST /api/hospital/link-account` strictly verifies official institutional credentials (`hospitalReferenceId`, `regNumber`, `email`, `phone`). One user links at most one hospital record, and one hospital record can be linked to at most one user account.
+    - **Hospital Portal & Inventory Ownership Governance**:
+      - Hospital identity is derived strictly from backend `UserPrincipal.getId()`. Client-supplied hospital IDs cannot override authenticated ownership.
+      - Hospital users manage only their own hospital profile (`GET/PUT /api/hospital/profile`), their own inventory batches (`GET/POST /api/hospital/inventory`, `POST /adjust-stock`, `PUT /status`, `POST /discard`), aggregate stock summary (`GET /api/hospital/inventory/summary`), assigned emergency blood requests (`GET /api/hospital/requests`, `PATCH /status`), and activity history (`GET /api/hospital/activity`).
+      - Only `APPROVED` hospitals may perform operational inventory adjustments, status updates, biohazard discards, and batch creation. `PENDING`, `REJECTED`, or `SUSPENDED` hospitals are blocked with 403 Forbidden.
+      - Cross-hospital access (IDOR) is strictly rejected with 403 Forbidden.
+      - All inventory creation, stock adjustments, and biohazard discards record the authenticated actor's `actor_user_id` in `blood_inventories` and append immutable records in `admin_audit_logs`.
+    - **Frontend Hospital Portal Migration**:
+      - `LoginPage.jsx` 4-role switcher includes `Hospital` tab, authenticating via JWT and routing directly to `hospital-portal`. Forced password change flow supported.
+      - `HospitalPortalPage.jsx` (`case 'hospital-portal'`): Comprehensive clinical blood bank management interface with 4 tabs: Blood Inventory (KPI metrics, multi-dimensional filters, Add Batch modal, Adjust Stock modal with mandatory justification, Status Update modal, Biohazard Discard modal), Emergency Requests (view relevant requests and submit status transitions/notes), Facility Settings (accreditation credentials, update contact phone, address, contact person, and blood bank availability), and Audit History (immutable log of all operations performed by this hospital). Handles unlinked accounts with dedicated credential verification linking form, and displays informative institutional status banners for `PENDING` and `SUSPENDED` facilities.
+    - **Automated Verification Suite**: 136 automated backend tests passing (100% success rate), including all 17 mandatory test cases in `HospitalSecurityTest.java`. Frontend production build compiles cleanly in ~460ms.
+  - **Phase 4.5 Donor Portal Authentication & Migration (Hardened)**:
+    - **Donor Security Architecture**: Enforces `ROLE_DONOR` across all individual donor portal endpoints (`/api/donor/**`). Strictly requires Spring Security JWT authentication; missing or invalid tokens return `401 Unauthorized`; non-donor roles (`ROLE_HOSPITAL`, `ROLE_DOCTOR`, `ROLE_ADMIN` without donor role) return `403 Forbidden`. Shared `X-Admin-Key` cannot authorize donor operations.
+    - **Database Migration (`phase4_5_donor_auth.sql`)**: Additive idempotent migration ensuring `ROLE_DONOR` exists in `roles`, adding `actor_user_id BIGINT NULL` (with FK `fk_donors_actor_user` to `users(id)`) to `donors`, and creating the `donor_verification_otps` table (`id`, `user_id`, `donor_id`, `target_destination`, `otp_hash`, `attempts`, `max_attempts`, `expires_at`, `is_used`, `created_at`) with HMAC-SHA-256 hash storage and index `idx_dvo_user_donor`. All historical donor records remain intact.
+    - **Secure Donor Registration & Decoupled Medical Eligibility**:
+      - Donor account registration via `POST /api/donor/register` and `POST /api/auth/register-donor` creates a `User` account with `ROLE_DONOR` and a linked `Donor` record defaulting to `UNVERIFIED` medical status.
+      - Enforces strict input validation: valid email, phone, age (18-65), standardized blood group (`A+`, `A-`, `B+`, `B-`, `AB+`, `AB-`, `O+`, `O-`), city, location, and consent confirmation.
+      - **Decoupled Medical Clearance**: Donor authentication is strictly decoupled from medical clearance. Donors authenticate, manage contact details, view matching blood requests, and set availability, but cannot modify their own medical status (`UNVERIFIED`, `APPROVED`, `REJECTED`, `DEFERRED`), approval date, or medical reviewer details. Medical verification remains exclusively under Super Admin accredited clinicians (`POST /api/doctors/**`).
+    - **Zero Auto-Linking & Cryptographic HMAC-SHA-256 OTP Account Linking**:
+      - Existing unlinked donor records (`user_id = NULL`) are never claimed automatically by email or phone.
+      - Explicit linking is a two-step cryptographic OTP workflow:
+        - `POST /api/donor/request-link-otp`: Validates donor reference, phone, and email against the unlinked record. Generates a secure random 6-digit numeric OTP, stores its HMAC-SHA-256 digest in `donor_verification_otps` using securely configured `HAEMALINK_OTP_SECRET` (minimum 32 bytes; fails startup if weak/missing). Zero plain OTPs are logged or exposed in HTTP responses.
+        - **Rate Limiting**: Enforces 60-second cooldown per requesting user AND per target donor record (`countByDonorIdAndCreatedAtAfter`), preventing attackers from bypassing cooldowns by creating new accounts or switching sessions.
+        - **Delivery Binding & Rollback**: OTP is dispatched strictly to the stored donor contact details (`donor.getEmail()` and `donor.getPhone()`). Requester cannot choose or override destination. Delivery failures (`DonorOtpDeliveryException`) trigger transaction rollback, leaving zero unlinked/insecure state and zero orphaned OTP records. (Simulated delivery abstraction in place; real external SMS/SMTP provider is an incomplete requirement for live production deployment).
+        - `POST /api/donor/verify-link-otp`: Acquires database-level pessimistic write lock (`SELECT ... FOR UPDATE` via `findActiveOtpsForUpdate`) on the active unused OTP row, serializing simultaneous replay and verification attempts. Compares HMAC digests using constant-time `MessageDigest.isEqual`. Atomic attempt counters increment and invalidations commit even on failures via `@Transactional(noRollbackFor = ForbiddenOperationException.class)`. Enforces 10-minute expiry, 3-attempt limit, and single-use replay protection. Locks donor row (`findByDonorReferenceIdForUpdate`) to guarantee exactly one user claims a donor. Enforces 1-to-1 database unique constraint (`donors.UK4qgpfd2ct0r5uxwu197g6ruq3`).
+    - **Donor Portal, Profile & Self-Service Availability Governance**:
+      - Donor identity is derived strictly from backend `UserPrincipal.getId()`. Client-supplied IDs cannot spoof donor records.
+      - View own profile (`GET /api/donor/profile`): Returns combined user and donor clinical profile with masked sensitivity flags.
+      - Permitted profile updates (`PUT /api/donor/profile`): Allows updating phone, city, location, and last donation date. Blood group, medical status, and clinical notes are immutable and protected against mass assignment.
+      - Self-service availability transitions (`PUT /api/donor/availability`): Donors manage their own availability (`Available Now`, `Available this Weekend`, `Temporarily Unavailable`). Records `actor_user_id` on the donor record and appends an immutable record in `admin_audit_logs`.
+      - Compatible emergency blood requests (`GET /api/donor/requests`): Donors view open emergency blood requests matching their blood group.
+    - **Frontend Donor Portal Migration**:
+      - `LoginPage.jsx` 4-role switcher includes `Donor` tab, authenticating via JWT and routing directly to `donor-portal`.
+      - `DonorPortalPage.jsx` (`case 'donor-portal'`): Clean responsive donor portal displaying medical verification status banner, self-service availability toggle, editable contact info form, matching blood request stream, and 2-step OTP account linking modal for unlinked legacy donors.
+    - **Automated Verification Suite**: 168 automated backend tests passing (100% success rate), including all 21 mandatory test cases in `DonorSecurityTest.java` and all 11 concurrency/HMAC/lifecycle integration tests in `DonorOtpSecurityIntegrationTest.java`. Frontend production build compiles cleanly in ~450ms.
+  - **Phase 4.6 Independent Security and Source-Code Audit (Audit-Only)**:
+    - **Scope & Method**: Comprehensive manual and automated inspection of entire Phase 4 authentication architecture (Phases 4.1–4.5), covering source code, MySQL schemas/constraints, Spring Security configuration, and live multi-threaded tests. No production code modified during this audit phase.
+    - **Executive Summary**: The core authentication architecture (BCrypt-12, short-lived HMAC-SHA256 JWTs, rotating refresh tokens with reuse detection, atomic Super Admin multi-instance bootstrap via `SELECT ... FOR UPDATE` row locks, and Phase 4.5 cryptographic HMAC-SHA256 OTP engine with pessimistic locking) is robust and correctly prevents direct bypass. Zero plaintext passwords or tokens exist in storage or logs. All 168 automated backend tests pass against live MySQL, and frontend compiles cleanly.
+    - **Identified Findings (Prioritized for Phase 4.7 Remediation)**:
+      - **HIGH (H-1)**: Lack of database pessimistic row locking in `DoctorService.linkDoctorAccount` and `HospitalService.linkHospitalAccount` exposes legacy clinician and hospital account claims to race-condition overwrites.
+      - **HIGH (H-2)**: Incomplete Origin/Referer check in `AuthController.validateCsrfProtection` allows requests omitting both headers to bypass Step 1 origin comparison (relying solely on custom header presence).
+      - **HIGH (H-3)**: Absence of automated database migration versioning tool (Flyway/Liquibase), relying on manual `.sql` files and Hibernate `ddl-auto=update`.
+      - **MEDIUM (M-1)**: Plaintext MySQL password hardcoded in `backend/src/main/resources/application.properties` with no env-var override, alongside enabled `spring.jpa.show-sql=true`.
+      - **MEDIUM (M-2)**: `BloodRequestController` serializes raw `BloodRequest` JPA entities over public endpoints (`/api/requests/**`), exposing internal IDs (`actorUserId`, `hospitalId`).
+      - **MEDIUM (M-3)**: Dual conflicting CORS declarations between `SecurityConfig` (strict enumerated origins) and `CorsConfig` (wildcard origin patterns `http://localhost:*` with credentials).
+      - **MEDIUM (M-4)**: Dead test-fallback branch in `DonorVerificationService.recordDecision` allowing unauthenticated execution if `authenticatedUserId` is null.
+      - **MEDIUM (M-5)**: Cookie `Secure` attribute defaults to `false` in `CookieUtil.java`, risking cleartext transmission if deployed without explicit `HAEMALINK_COOKIE_SECURE=true`.
+      - **MEDIUM (M-6)**: OTP delivery operates via in-memory simulation (`SimulatedDonorOtpDeliveryService`) without external SMS/SMTP provider credentials for live delivery.
+      - **LOW (L-1)**: Frontend `api.js` lacks automatic 401 response interceptor for seamless silent JWT refresh retry.
+      - **LOW (L-2)**: Retired `AdminKeyInterceptor` class retained in `security/` package despite being disabled in `AdminKeyConfig`.
+      - **LOW (L-3)**: Missing customized HTTP response security headers (CSP, HSTS, Permissions-Policy).
+  - **Phase 4.7 Stage 1 — Critical Security Fixes**:
+    - **Doctor & Hospital Concurrency Pessimistic Locking**: Added `@Lock(LockModeType.PESSIMISTIC_WRITE)` (`SELECT ... FOR UPDATE`) to `DoctorRepository.findByDoctorReferenceIdForUpdate` and `HospitalRepository.findByHospitalReferenceIdForUpdate`. `DoctorService.linkDoctorAccount` and `HospitalService.linkHospitalAccount` enforce transactional serialization with `@Transactional(noRollbackFor = ForbiddenOperationException.class)`. Competing simultaneous claims are safely serialized and rejected without race conditions. Verified with multi-threaded MySQL integration tests in `AccountLinkingConcurrencyIntegrationTest.java`.
+    - **Strict CSRF Protection for Cookie Operations**: In `AuthController.validateCsrfProtection`, cookie-authenticated state-changing operations (`/api/auth/refresh`, `/api/auth/logout`) strictly require at least one valid `Origin` or `Referer` header matching `allowedOrigins`. Requests with missing origin/referer or untrusted origin/referer are rejected with 403 Forbidden. Custom anti-CSRF header (`X-CSRF-Token` or `X-Requested-With`) remains strictly enforced.
+    - **Doctor Verification Identity Enforcement**: Completely removed the unauthenticated test-fallback branch in `DonorVerificationService.recordDecision`. Clinician identity is derived strictly from the authenticated `UserPrincipal`. Unauthenticated decision attempts return 401 Unauthorized. Legacy test suites updated to use authenticated security contexts.
+    - **Verification Suite**: 171 automated backend tests passing (100% success rate across all unit, web, security, and real MySQL concurrency integration tests). Frontend production build compiles cleanly in ~440ms.
+  - **Phase 4.7 Stage 2 — Configuration and Data Protection**:
+    - **Database Credentials Externalization**: `spring.datasource.password=${SPRING_DATASOURCE_PASSWORD}` is strictly required from the environment without any hardcoded fallback password in `application.properties`. Missing credentials cause startup failure. `spring.jpa.show-sql=false` by default. Testing profile in `src/test/resources/application.properties` supplies credentials for automated test execution.
+    - **Public Blood Request DTO (`BloodRequestPublicDto`)**: Introduced `BloodRequestPublicDto` across public and donor request endpoints (`/api/requests`, `/api/blood-requests`, `/api/donor/requests`), strictly omitting internal `actorUserId` and internal `hospitalId` ownership foreign keys while preserving all operational and triage fields. Administrative endpoints (`/api/admin/requests/**` and `/api/hospital/requests/**`) remain separate.
+    - **Centralized Strict CORS Policy**: Removed conflicting `CorsConfig.java` wildcard port mapping. Strict CORS policy is centralized exclusively in `SecurityConfig.corsConfigurationSource()`, binding to explicitly enumerated origins in `haemalink.cors.allowed-origins` (`http://localhost:5173`, `http://localhost:3000`, `http://127.0.0.1:5173`, `http://127.0.0.1:3000`). Preflight `OPTIONS` requests require matching origins, returning credentials and allowed headers.
+    - **Production Refresh Cookie Hardening**: Default `haemalink.auth.cookie.secure` in `CookieUtil.java` and `application.properties` is set to `true` (`${HAEMALINK_COOKIE_SECURE:true}`), enforcing the `Secure` attribute in production. Local development allows explicit `HAEMALINK_COOKIE_SECURE=false`. HttpOnly, SameSite=Strict, Path=/api/auth, and 7-day expiration are preserved and verified.
+    - **Verification Suite**: 176 automated backend tests passing (100% success rate), including dedicated `Stage2SecurityConfigTest`. Frontend production build compiles cleanly in ~620ms.
+  - **Phase 4.7 Stage 3 — Database Migration Management (Flyway Integration)**:
+    - **Flyway Dependencies**: Integrated `org.springframework.boot:spring-boot-starter-flyway`, `org.flywaydb:flyway-core`, and `org.flywaydb:flyway-mysql` (v12.11.0) into `pom.xml`.
+    - **Sequential Versioned Migrations**: Migrations organized in `backend/src/main/resources/db/migration/`:
+      - `V1__initial_schema.sql`: Foundational tables (`hospitals`, `donors`, `blood_requests`).
+      - `V2__doctor_verification.sql`: Phase 1 clinician verification schema (`doctors`, `donor_verification_events`, indexes).
+      - `V3__admin_dashboard.sql`: Phase 3 Super Admin dashboard schema (`admin_audit_logs`, `platform_settings`, hospital columns).
+      - `V4__blood_bank_inventory.sql`: Phase 3.3 accredited hospital blood inventory schema (`blood_inventories`).
+      - `V5__auth_schema.sql`: Phase 4.1 security core schema (`roles`, `users`, `user_roles`, `refresh_tokens`, user foreign keys).
+      - `V6__audit_actor.sql`: Phase 4.2 Super Admin audit trail attribution (`actor_user_id` on `admin_audit_logs`).
+      - `V7__doctor_auth.sql`: Phase 4.3 doctor audit actor attribution (`actor_user_id` on `donor_verification_events`).
+      - `V8__hospital_auth.sql`: Phase 4.4 hospital ownership attribution (`hospital_id`, `actor_user_id` on `blood_requests`, `blood_inventories`).
+      - `V9__donor_auth.sql`: Phase 4.5 donor authentication schema (`actor_user_id` on `donors`, `donor_verification_otps`).
+      - Legacy unversioned phase scripts safely archived to `backend/src/main/resources/db/legacy/`.
+    - **Safe Baseline & Adoption Strategy**:
+      - `spring.flyway.baseline-on-migrate=true` and `spring.flyway.baseline-version=9` with description `Existing Phase 4.5 Schema Baseline`.
+      - On existing populated databases (`haemalink`), Flyway creates `flyway_schema_history` and establishes baseline version 9 without attempting to duplicate or re-run existing DDL. All pre-existing records and constraints are 100% preserved.
+      - On fresh/empty databases (CI or new deployments), Flyway automatically executes migrations `V1` through `V9` sequentially from scratch.
+    - **Strict Hibernate Validation**: Replaced `spring.jpa.hibernate.ddl-auto=update` with `spring.jpa.hibernate.ddl-auto=validate`. Flyway is the exclusive authority for schema changes. Application startup fails immediately if database schema deviates from JPA entity definitions or if migrations fail.
+    - **Database Backup & Disaster Recovery**:
+      - Pre-migration full database backup captured at `backend/backup_haemalink_phase4_7_stage3.sql` (30,484 bytes, 13 tables, all rows, routines, and constraints preserved).
+      - Recovery procedure: `mysql -u root -p haemalink < backend/backup_haemalink_phase4_7_stage3.sql`.
+    - **Automated Verification Suite**: 178 automated backend tests passing (100% success rate across all unit, web, security, and integration tests, including `FlywayMigrationIntegrationTest` testing fresh migration and baseline adoption). Frontend production build compiles cleanly in ~390ms.
+  - **Phase 4.7 Stage 4 — Final Security Hardening**:
+    - **Frontend Automatic Token Refresh**:
+      - Implemented transparent 401 intercept and refresh in `frontend/src/services/api.js`.
+      - **Single Shared Refresh Operation**: Deduplicates concurrent expired-token requests using an in-flight `refreshPromise` so multiple parallel requests execute exactly one `/api/auth/refresh` network call.
+      - **Retry at Most Once**: Every retried request carries a retry flag preventing infinite loops.
+      - **In-Memory State Wiping & Expiry Notification**: If refresh fails, in-memory access token is cleared and `setOnAuthExpired` notifies `AuthContext` to clear user state.
+      - **HttpOnly Cookie Preservation**: Refresh calls transmit HttpOnly cookies (`credentials: 'include'`) along with anti-CSRF headers (`X-Requested-With: XMLHttpRequest`).
+      - Bypasses refresh for auth entrypoints (`/auth/login`, `/auth/refresh`, `/auth/bootstrap-admin`).
+    - **Removal of Obsolete Security Code**:
+      - Completely deleted `AdminKeyConfig.java` and `AdminKeyInterceptor.java`.
+      - Cleaned up all obsolete imports and Javadocs across controllers.
+      - Zero legacy `X-Admin-Key` authentication fallback remains; all admin and clinician endpoints strictly require Spring Security JWTs with corresponding roles (`ROLE_ADMIN`, `ROLE_DOCTOR`).
+    - **HTTP Security Headers**:
+      - Configured comprehensive security headers in `SecurityConfig.java`:
+        - `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https: blob:; connect-src 'self' http://localhost:8080 http://localhost:5173 http://127.0.0.1:8080 http://127.0.0.1:5173 https:; frame-ancestors 'none'; object-src 'none'; base-uri 'self';`
+        - `Strict-Transport-Security` (HSTS): `max-age=31536000; includeSubDomains` on HTTPS connections.
+        - `Referrer-Policy`: `strict-origin-when-cross-origin`.
+        - `Permissions-Policy`: `geolocation=(), microphone=(), camera=(), payment=(), usb=()`.
+        - `X-Frame-Options`: `DENY`.
+        - `X-Content-Type-Options`: `nosniff`.
+    - **Flyway Baseline Safety Guards**:
+      - Created `Phase45BaselineSafetyCallback` (`BEFORE_BASELINE` hook registered via `FlywayConfigurationCustomizer`).
+      - Automatically validates that any pre-existing database schema attempting adoption at version 9 contains all 13 Phase 4.5 tables and critical attribution/auth columns (`actor_user_id`, `hospital_id`, `medical_status`, `otp_hash`, etc.).
+      - Strictly rejects incomplete, older (e.g. Phase 1-3), or corrupted schemas with descriptive `FlywayException`, preventing silent baseline corruption.
+    - **Production Deployment Readiness Requirement**:
+      - Production readiness **cannot be claimed while real SMS/Email OTP delivery remains unconfigured**. The system currently uses `SimulatedDonorOtpDeliveryService` for development and automated testing. Production deployment strictly requires configuring a real external provider (e.g. Twilio/SendGrid/SES) via `haemalink.otp.delivery.provider`.
+    - **Phase 4.8 — Production Readiness Hardening**:
+      - **Stage 1 (OTP Production Safety & Hardened Enforcement)**:
+        - Profile-driven safety: `haemalink.otp.delivery.env=${HAEMALINK_OTP_ENV:${HAEMALINK_APP_ENV:${HAEMALINK_CSP_ENV:prod}}}` defaults to `prod`.
+        - **Unconditional Production Simulated Delivery Rejection**: In production profile, simulated OTP delivery is rejected unconditionally by `SimulatedDonorOtpDeliveryService` and `DonorService`, even when `HAEMALINK_OTP_DELIVERY_ENABLED=true`.
+        - **Legacy Account Linking Guard**: Prevented whenever the configured provider is `simulated` in production or whenever no real provider implementation exists. Throws `DonorOtpDeliveryException` (mapped to `503 Service Unavailable`).
+        - **Unsupported Provider Name Rejection**: Any provider name other than `simulated` (such as `twilio`, `sendgrid`, `aws-ses`) is strictly rejected as unsupported. Configuration cannot imply that an external provider is integrated when it is not.
+        - **Strict Test/Dev Isolation**: Simulated OTP delivery and test cache population are preserved exclusively for development and automated testing (`dev` / `test` profiles).
+        - **Zero Plaintext Exposure**: Plaintext OTP values are never printed to logs or included in API response envelopes.
+        - **New Registration & Normal Login Preserved**: New donor registration (`POST /api/donor/register`) and normal donor login (`POST /api/auth/login`) operate completely without OTP and remain 100% operational across all environments.
+      - **Stage 2 (Production Content Security Policy Hardening)**:
+        - Configured profile-driven CSP in `SecurityConfig.java` controlled by `haemalink.security.csp.env=${HAEMALINK_CSP_ENV:prod}` and `haemalink.security.csp.connect-src=${HAEMALINK_CSP_CONNECT_SRC:}`.
+        - **Production Policy (`prod` default)**:
+          - Completely eliminates localhost / `127.0.0.1` ports from policy headers.
+          - Removes broad `https:` wildcard from both `connect-src` and `img-src`.
+          - Strictly restricts `connect-src` to `'self'` plus verified custom backend API origins configured via `HAEMALINK_CSP_CONNECT_SRC`.
+          - Restricts `img-src` to `'self' data: blob:`.
+          - Restricts `style-src` to `'self' 'unsafe-inline' https://fonts.googleapis.com` and `font-src` to `'self' https://fonts.gstatic.com data:`.
+        - **Development / Test Policy (`dev` / `test`)**:
+          - Selectively permits localhost Vite dev server (`http://localhost:5173`, `http://127.0.0.1:5173`) and local backend (`http://localhost:8080`, `http://127.0.0.1:8080`).
+      - **Stage 3 (Automated Verification Suite)**:
+        - 203 automated backend tests passing against real MySQL database (100% success rate across all unit, security, integration, and Flyway migration tests, including 10 dedicated Phase 4.8 tests in `Stage48ProductionReadinessTest`).
+        - 5/5 Node.js token refresh verification tests passing.
+        - Frontend Vite production build succeeds cleanly in ~400ms.
+      - **Stage 4 (Production Deployment & Configuration Requirements)**:
+        - **Operational Requirement**: Real external SMS / email provider (e.g. Twilio Verify, SendGrid, AWS SES) must be integrated and verified before setting `HAEMALINK_OTP_DELIVERY_ENABLED=true` in production.
+        - **Mandatory Production Environment Variables**:
+          - `SPRING_DATASOURCE_PASSWORD`: Production MySQL root/app user password (no fallback permitted).
+          - `HAEMALINK_JWT_SECRET`: Minimum 32-byte (256-bit) cryptographically strong secret for HMAC-SHA256 JWT signing.
+          - `HAEMALINK_OTP_SECRET`: Dedicated minimum 32-byte secret for HMAC-SHA256 OTP hashing (falls back to `HAEMALINK_JWT_SECRET` if not independently set).
+          - `HAEMALINK_BOOTSTRAP_SECRET`: Secret key required to access one-time Super Admin bootstrap endpoint.
+          - `HAEMALINK_OTP_ENV`: Set to `prod` in production environments (defaults to `prod`).
+          - `HAEMALINK_OTP_DELIVERY_ENABLED`: Set to `false` until real provider is deployed (blocks legacy linking with 503). Set to `true` only after real SMS/email provider implementation is added to the codebase.
+          - `HAEMALINK_OTP_DELIVERY_PROVIDER`: Must NOT be configured to `twilio`, `sendgrid`, or `aws-ses` until a concrete provider class implementing `DonorOtpDeliveryService` is added.
+          - `HAEMALINK_CSP_ENV`: Set to `prod` (enforces strict CSP with zero localhost origins).
+          - `HAEMALINK_CSP_CONNECT_SRC`: Space-delimited production API backend origin(s) permitted for browser AJAX/fetch (e.g. `https://api.haemalink.org`).
+          - `HAEMALINK_CORS_ALLOWED_ORIGINS`: Comma-delimited production frontend origin(s) permitted for CORS and CSRF validation (e.g. `https://haemalink.org,https://app.haemalink.org`).
+    - **Phase 4.9 — Security Audit Remediation**:
+      - **C-1: Doctor Privilege Escalation Remediation**:
+        - Completely removed legacy/obsolete `POST /api/doctors/{doctorReferenceId}/verify` endpoint from `DoctorController`.
+        - Doctor accreditation is exclusively controlled by the Super Admin endpoint `POST /api/admin/doctors/{doctorReferenceId}/verify`, protected by `ROLE_ADMIN`.
+        - Any attempt by `ROLE_DOCTOR` or other roles to self-verify or verify peers via `/api/doctors/**` returns `404 Not Found` (or `403 Forbidden`).
+      - **M-1: Exception Information Disclosure Remediation**:
+        - Sanitized HTTP 500 error responses in `GlobalExceptionHandler.java`.
+        - Raw `ex.getMessage()` is no longer returned in API responses; exceptions are logged securely with full stack traces on the server.
+        - Client receives generic message: `"An unexpected internal error occurred. Please contact system support."`.
+        - Dedicated handlers for `NoResourceFoundException` (404) and `HttpRequestMethodNotSupportedException` (405) prevent routing exceptions from falling through to generic 500 handlers.
+      - **L-1: Public Endpoint Bounded Sliding Window Rate Limiting (Caffeine Hardened)**:
+        - Implemented thread-safe `PublicEndpointRateLimitingFilter` operating before `UsernamePasswordAuthenticationFilter`.
+        - **Bounded Storage & Memory Safety**: Storage is backed by a thread-safe Caffeine cache (`maximumSize=20000`, `expireAfterAccess=5m`). Inactive IP keys automatically expire after 5 minutes of inactivity; distributed scanning or IP rotation cannot cause unbounded memory growth.
+        - **Per-Key Lock Isolation**: Replaced global filter synchronization with isolated per-client `ClientSlidingWindow` synchronization. Requests from distinct client IPs execute concurrently without lock contention, while concurrent requests from the same IP are accurately serialized without race conditions or counter over-allocation.
+        - **Sliding-Window Enforcements**:
+          - Login limit: 10 requests per 60 seconds (`/api/auth/login`).
+          - Registration limit: 5 requests per 60 seconds (`/api/auth/register-*`, `/api/doctors/register`, `/api/hospital/register`, `/api/donor/register`, `/api/donors`, `/api/donors/register`, `/api/hospitals`).
+          - Returns `429 Too Many Requests` with `Retry-After: 60` and constant JSON error envelope when thresholds are breached.
+        - **Proxy Spoofing Resistance**: Untrusted client-supplied `X-Forwarded-For` and `X-Real-IP` headers are disregarded by default (`haemalink.rate-limit.trust-forwarded-headers=false`), keying on `request.getRemoteAddr()`. In deployments behind a trusted reverse proxy (e.g. Nginx, Cloudflare), set `HAEMALINK_RATE_LIMIT_TRUST_FORWARDED_HEADERS=true` only when the proxy strips untrusted client headers and enforces trusted upstream IP forwarding.
+        - **Multi-Instance Deployment Limitation**: The in-memory Caffeine cache operates locally within each JVM instance. In horizontally scaled multi-node clusters behind a round-robin load balancer without IP stickiness, limits apply per node (effective cluster limit = $N \times \text{limit}$). For multi-node production deployments, rate limiting should either be terminated at the edge/gateway layer (Cloudflare, AWS WAF, or Nginx `limit_req_zone`) or backed by a centralized Redis token-bucket store.
+      - **L-2: CORS Allowed Headers Cleanup**:
+        - Permanently removed obsolete administrative headers `"X-Admin-Key"` and `"X-Admin-Operator"` from `SecurityConfig` CORS configuration.
+      - **Automated Verification Suite**: 218 automated backend tests passing against real MySQL database (100% success rate across all unit, web, security, and integration tests, including 7 dedicated Caffeine rate-limiter tests in `PublicEndpointRateLimitingFilterTest` and 8 remediation tests in `Stage49SecurityAuditRemediationTest`). 5/5 Node.js token refresh verification tests passing. Frontend production build compiles cleanly in <500ms.
+  - **Frontend Doctor Portal Migration**:
+    - `LoginPage.jsx` provides 4-role switcher (`Admin`, `Doctor`, `Hospital`, `Donor`). Doctor tab authenticates clinicians and routes them directly to `doctor-console`.
+    - `DoctorConsolePage.jsx` completely eliminates manual `adminKey` and manual `doctorReferenceId` inputs. Integrates with `useAuth()`. Handles unauthenticated prompts, 403 non-doctor screens, interactive "Link Clinical Profile" form for unlinked accounts, informative status banners for `PENDING` and `SUSPENDED` doctors, and direct one-click verification review for `VERIFIED` doctors.
+  - **Automated Verification Suite**: 119 automated backend tests passing (100% success rate), including all 14 mandatory test cases in `DoctorSecurityTest.java`. Frontend production build compiles cleanly in ~430ms.
+- Donor self-service availability is authenticated under `/api/donor/availability` for donors with `ROLE_DONOR`. Self-service values are `Available Now`, `Available this Weekend`, and `Temporarily Unavailable`.
+- CORS is strictly configured in SecurityConfig for enumerated origins in `haemalink.cors.allowed-origins` (e.g. `http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000`). Wildcard port matching is disabled.
+- Public reference IDs (`DNR-####`, `REQ-#####`) are generated randomly and uniqueness-checked in the service layer; don't replace them with DB `id`.
+- `GET /api/health` returns `{status: "HaemaLink backend is running"}`.
+
+## Frontend notes
+
+- No react-router. `src/App.jsx` owns `currentPage` and switches pages itself; `onNavigate(pageId)` is the navigation API. Adding a page means: create it in `src/pages/`, import + add a `case` in `App.jsx`, then add the link in `src/components/Navbar.jsx` (and `Footer.jsx` where relevant).
+- The UI is mixed: `App.jsx` seeds `donors`/`requests`/`hospitals` from `src/data/sampleData.js`; donor, blood-request and hospital registration forms POST to the backend and append the response to local state; `FindDonorsPage` and `HospitalRegisterPage` load live records via `apiService.getDonors()`/`getHospitals()` (`GET /api/donors`, `GET /api/hospitals`) with their own loading/error/empty states. `DashboardPage` fetches its headline counters from `apiService.getDashboardStats()` (`GET /api/dashboard/stats`) with loading/error/retry states, but its emergency request stream, reserve gauges, and proximity mesh remain sample-based. `getBloodRequests()` is still unused. Don't assume other pages reflect DB contents.
+- **Phase 2 Frontend Modules**:
+  - `DoctorConsolePage` (`case 'doctor-console'`): Clinical review workspace for reviewing pending donors (`GET /api/doctors/verification-queue`). Protected by in-memory `adminKey` (`X-Admin-Key` header) and `doctorReferenceId` (must belong to a `VERIFIED` doctor). Supports Approve (`APPROVED`), Reject (`REJECTED`), and Request Re-check (`DEFERRED`) with optional clinical notes up to 500 characters. The admin key is kept exclusively in component state and is never written to URLs, localStorage, or browser persistence.
+  - `DonorAvailabilityPage` (`case 'donor-availability'`): Shows live aggregate registry availability metrics across `Available Now`, `Available this Weekend`, and `Temporarily Unavailable`. The self-service availability form is deliberately locked/disabled until donor authentication/OTP exists. Displays educational contrast between medical verification and availability.
+  - `FindDonorsPage`: Groups records into distinct sections for "Eligible Donors" (`GET /api/donors/eligible`), "Verified · Currently Unavailable", and "Pending Medical Verification". Only eligible donors have the active "Request Emergency Contact" action; pending donors display disabled "Awaiting Medical Verification" status. Respects healthcare privacy: contact details (email, phone, reviewer IDs) are never exposed.
+  - `DashboardPage`: Headline cards include live "Eligible Donors" and "Pending Medical Verification" counts fetched directly from `GET /api/dashboard/stats`, linking to `find-donors` and `doctor-console`.
+- **Phase 3 Frontend Modules**:
+  - `AdminDashboardPage` (`case 'admin-dashboard'`): Super Admin command center protected by transient in-memory `adminKey` (`X-Admin-Key` header) and operator name attribution. Never writes admin credentials to localStorage, sessionStorage, or URLs.
+  - **Overview**: Live telemetry KPI cards (hospitals, doctors, donors, blood requests, audit logs), system health, and direct navigation links.
+  - **Hospital Management**: Live filterable hospital registry (`ALL`, `PENDING`, `APPROVED`, `REJECTED`, `SUSPENDED`) with client search. Accreditation review modal requiring manual verification of clinical establishment license number (`regNumber`) before approval. Supports Approve, Reject, Suspend, and Reinstate actions with confirmation dialogs, audit note captures, and live telemetry refresh.
+  - **Doctor Management**: Live filterable doctor registry (`ALL`, `PENDING`, `VERIFIED`, `SUSPENDED`) with search across names, licenses, and specializations. Credential review modal requiring manual authentication of medical council license number (`regNumber`) before verification. Supports Verify, Suspend, and Reinstate actions with confirmation dialogs, audit reason captures, and live telemetry refresh.
+  - **Donor Management**: Live filterable donor registry with exact backend medical statuses (`ALL`, `UNVERIFIED`, `APPROVED`, `DEFERRED`, `REJECTED`). Contact information (phone, email) is masked by default (`AdminDonorDetailDto`). Authorized Contact Reveal workflow requires operator attribution and clinical justification, calling `POST /api/admin/donors/{id}/reveal-contact` and displaying unmasked details strictly in transient component memory. Clinical Verification History modal displays append-only verification events (`GET /api/admin/donors/{id}/audit-trail`). Medical verification decisions remain exclusively with verified doctors.
+  - **Blood Request Management**: Live filterable emergency blood request registry with status (`ALL`, `Active Matching`, `Fulfilled`, `Cancelled`) and priority filters (including `CRITICAL`). Ticket triage modal connects to `PATCH /api/admin/requests/{id}` supporting status transitions, priority escalations, mandatory confirmation checkboxes for terminal states (`Fulfilled`, `Cancelled`), audit notes up to 500 characters, and operator attribution. Respects clinical boundary: administrators manage logistics and triage, never inventing medical requirements. Full ticket details modal for audit and clinical context review.
+  - **Audit Logs Module**: Live chronological query interface querying `GET /api/admin/audit-logs` ordered newest first. Strictly read-only: displays timestamp, action code, target domain (`HOSPITAL`, `DOCTOR`, `DONOR`, `BLOOD_REQUEST`, `PLATFORM_SETTING`), target ID, operator attribution, and change details. Supports filtering across target domain, action type, and operator, with live search and client-side pagination. Detailed audit record inspection modal for unabridged payload inspection and copying. Zero edit, delete, or clear controls exist, preserving the immutable append-only ledger.
+  - **Platform Settings Module**: Operational configuration control plane connected to `GET /api/admin/settings` and `PUT /api/admin/settings`. Controls live system parameters: Emergency Alert Scope (`emergency_broadcast_mode`: `REGIONAL` vs `NATIONAL`), Registration Intake Gates (`donor_registration_open`, `doctor_registration_open`, `hospital_registration_open`: `TRUE`/`FALSE`), and System Maintenance State (`maintenance_mode`: `FALSE`/`TRUE`). Enforces mandatory confirmation checkboxes for sensitive operational transitions (`maintenance_mode`, `NATIONAL` crisis broadcast, and intake closures). Captures operational justifications and operator attribution producing immutable `SETTING_UPDATE` records in `admin_audit_logs`.
+  - **Reports & Analytics Module**: Read-only executive telemetry dashboard (`tab: analytics`) connected to `GET /api/admin/analytics/{summary, donors, requests, hospitals, doctors}` using transient in-memory `adminKey`. Displays executive KPI strip (total donors with % verified, blood requests with % fulfilled & critical STAT count, partner hospitals with % accredited, and clinicians with % verified credentials), interactive start-date and end-date filters (`yyyy-MM-dd`) with "All-Time" quick reset, domain focus pills (`ALL`, `DONORS`, `REQUESTS`, `HOSPITALS`, `DOCTORS`), and responsive CSS visual distribution progress bars. Provides detailed breakdown grids for: donor demographics (verification coverage, ABO/Rh blood groups, top geographic cities, availability readiness), emergency blood requests (lifecycle pipeline, blood group demand, STAT urgency, total units required), healthcare facility accreditation (accreditation statuses and facility types), and clinician credentials (verification statuses and specializations). Strictly preserves healthcare privacy by calculating and displaying only database-level aggregates; personal donor/patient contact information and medical notes are never exposed. Features client-side aggregated report exports (JSON and CSV) containing zero PII.
+  - **Blood Bank Inventory Module**: Clinical inventory workspace (`tab: inventory`) connected to `/api/admin/inventory/**` using transient in-memory `adminKey`. Displays executive KPI cards (total available units, low-stock alerts, expiry warnings, distinct hospital counts), blood group & component type distribution progress bars, and live urgent alert banners (`/alerts/expiry` and `/alerts/low-stock`). Features comprehensive inventory registry with search and multi-dimensional filters (hospital, blood group, component type, inventory status, expiry warning). Strict governance workflows: new batch registration restricted exclusively to `APPROVED` accredited hospitals (`BloodInventoryRequestDto`); audited stock adjustment modal with real-time delta calculation and mandatory clinical justification (`StockAdjustmentDto`); status transition modal (`InventoryStatusUpdateDto`); and biohazard discard workflow with mandatory confirmation and disposal justification (`InventoryDiscardDto`). Inspect modal displays complete batch metadata, clinical lifecycle tags, and storage conditions. Creating blood requests strictly never touches or deducts stock automatically. Preserves donor/patient privacy by handling zero personal identification details.
+- On this machine, JDK 21 is installed at `C:\Program Files\Java\jdk-21.0.12.1`. When running Maven Wrapper from PowerShell sessions where `JAVA_HOME` is unset, prepend `$env:JAVA_HOME = "C:\Program Files\Java\jdk-21.0.12.1"`.
+- `services/api.js` reads `VITE_API_BASE_URL` (`.env.local`) with fallback `http://localhost:8080/api`. In dev, relative `/api` goes through the Vite proxy; the env var matters only when bypassing the proxy or serving `dist/`, which has no proxy.
+- Styling lives in `src/styles/design-tokens.css` and `global.css` plus `App.css`/`index.css`; inline styles are used heavily. Reuse existing tokens/classes rather than adding a CSS framework.
+- AI assistant is a client-side simulation (timers/static content). Login, Super Admin, Doctor, Hospital, and Donor portal authentications are fully integrated with backend Spring Security JWT & refresh cookies (Phases 4.2 - 4.5).
+- **Phase 5.2 Model Context Protocol (MCP) Server Architecture**:
+  - Standalone Node.js TypeScript service in `mcp-server/`. Uses official `StreamableHTTPServerTransport` on port 8081 (`http://localhost:8081/mcp`) and supports `--stdio`.
+  - **Zero Direct Database Access**: MCP has no JDBC or MySQL connection; it calls Spring Boot REST APIs (`http://localhost:8080/api`) exclusively.
+  - **Zero JWT Secret Possession**: MCP never holds `HAEMALINK_JWT_SECRET`. It forwards caller Bearer JWTs unmodified.
+  - **Spring Security Authority**: Spring Boot authoritatively enforces all permissions (`ROLE_ADMIN`, `ROLE_HOSPITAL`, `ROLE_DOCTOR`, `ROLE_DONOR`). Cached identities (via `GET /api/auth/me`) have a maximum 60s TTL and are used strictly for rate-limiting key resolution (`rate:user:{userId}`), never for authorization.
+  - **Mandatory Redis in Production**: Redis rate limiting (`USE_REDIS=true`) is required in production; production startup fails fast if Redis is down or disabled. In-memory limiter is restricted to dev/test.
+  - **Request & Origin Isolation**: Origin and Host validation prevent cross-origin abuse and DNS rebinding. Network socket strictly binds to loopback `127.0.0.1` by default; external/wildcard binding (`0.0.0.0`) is prohibited unless explicitly authorized via `MCP_ALLOW_EXTERNAL_BINDING=true`. `AsyncLocalStorage` isolates request context per asynchronous execution tree, preventing token cross-talk. Stateful sessions are strictly bound to authenticated user identity; cross-user session hijacking is rejected with 403 Forbidden.
+  - **Strict Tool Registry Boundaries (Stage 1, Stage 2 & Stage 3 Read-Only Production Hardening)**: Exposes exactly 7 verified public tools and 17 authenticated read-only tools (24 tools total) mapped 1:1 to verified Spring Boot endpoints. Strictly prohibits all mutations, status transitions, biohazard discards, stock adjustments, clinical approvals, and HITL execution tickets. Enforces request timeouts (504) and 2 MB bounded response size limits (502). Strictly enforces public data privacy contracts: `get_public_requests` excludes patient names, contact/phone numbers, emails, clinical notes, and database/actor IDs; `get_approved_hospitals` excludes personnel contact details (`contactPerson`, `phone`, `email`), license keys, and internal review notes; and `get_hospital_public_inventory` excludes physical storage locations and operator identities. Blood compatibility tool embeds mandatory clinical decision-support disclaimers.
+  - **Automated Verification Suite**: 99/99 automated tests passing across 29 suites in `mcp-server/test/` (100% success rate across real Redis integration on 127.0.0.1:6379, atomic sliding-window Lua execution, 50 parallel requests at limit, default 127.0.0.1 loopback binding and MCP_ALLOW_EXTERNAL_BINDING enforcement, Streamable HTTP transport lifecycle POST/GET/DELETE, health probe `/mcp/health`, Origin/Host security, fail-closed connection drops, production fail-fast startup, AsyncLocalStorage concurrency isolation, JWT forwarding, RBAC 401/403 propagation, role boundary enforcement, identity introspection, 60s cache expiry, bounded response size enforcement, empty state handling, Zod argument validation, public privacy stripping regression, and Stage 3 production hardening). 218/218 Spring Boot tests passing against real MySQL DB. Frontend production build compiles cleanly in ~1s.
+- **Phase 5.3 Stage 2: Backend HITL Foundation & Security Remediation**:
+  - Additive Flyway migration `V10__hitl_idempotency_and_audit_correlation.sql` preserving all existing V1–V9 tables and records:
+    - Adds `correlation_id VARCHAR(64) NULL` with index `idx_admin_audit_correlation_id` to `admin_audit_logs`.
+    - Creates `hitl_tickets` (`id`, `ticket_reference_id`, `idempotency_key`, `actor_user_id`, `actor_username`, `required_role`, `tool_name`, `target_type`, `target_id`, `canonical_parameters_hash`, `canonical_parameters_json`, `status`, `rejection_reason`, `correlation_id`, `expires_at`, `execution_started_at`, `completed_at`, `created_at`, `updated_at`).
+    - Creates `idempotent_requests` (`idempotency_key`, `actor_user_id`, `actor_username`, `http_method`, `canonical_endpoint`, `canonical_request_hash`, `status`, `response_status`, `response_body`, `correlation_id`, `created_at`, `updated_at`, `completed_at`).
+    - Foreign keys on `actor_user_id` strictly use `ON DELETE RESTRICT` with immutable `actor_username` snapshots, preventing cascading deletion of ticket history when user accounts are deleted.
+  - **Transaction & Expiry Architecture (Stage 1 Option A Alignment)**:
+    - MySQL is the sole authoritative durable store for approval tickets.
+    - Expiry discovery and auditing run entirely within Spring Boot against MySQL.
+    - Unlocked candidate selection in `HitlExpiryScheduler` avoids retaining long-lived row locks.
+    - Each candidate is processed in an isolated `@Transactional(propagation = Propagation.REQUIRES_NEW)` transaction via `HitlTicketExpiryService.expireSingleTicket(Long ticketId)` crossing the Spring proxy boundary.
+    - Independent row locking with `SELECT ... FOR UPDATE`, authoritative database-clock expiration check (`expires_at <= CURRENT_TIMESTAMP(6)`), and atomic transition to `EXPIRED` with corresponding `admin_audit_logs` record (`action = 'HITL_TICKET_EXPIRED'`).
+    - Multi-instance safe: concurrent workers on the same ticket cleanly serialize; exactly one transitions the status, while others evaluate `status != PENDING` and exit as clean no-ops.
+    - Cancellation and rejection (`POST /api/hitl/tickets/{ref}/cancel` and `/reject`) enforce row locks (`SELECT ... FOR UPDATE`), ownership/admin verification, past-due expiry detection (returning `410 Gone`), and atomic audit logging.
+  - **Security Remediation Invariants (Audit Alignment)**:
+    - **Database Clock Authority**: All candidate selection (`SELECT t.id FROM hitl_tickets t WHERE t.status = 'PENDING' AND t.expires_at <= CURRENT_TIMESTAMP(6)`), row-lock rechecks, and cancellation/rejection boundary checks exclusively query MySQL engine time via `ticketRepository.getCurrentDatabaseTime()` (`SELECT CURRENT_TIMESTAMP(6)`). All host JVM `LocalDateTime.now()` dependencies are eliminated from expiry logic.
+    - **Server-Authoritative Tool & Role Registry (`HitlToolRegistry`)**: Clients cannot provide or choose `requiredRole` (removed from `HitlTicketCreateRequestDto`). An immutable server-side registry defines all 14 approved sensitive tools, their required role, permitted target type, and strict parameter schemas. Derives actor identity strictly from authenticated `UserPrincipal` and rejects unknown tools, mismatched target types, and privilege escalation attempts with 403 Forbidden / 400 Bad Request.
+    - **JPA Entity Immutability**: All core ticket attributes (`ticketReferenceId`, `idempotencyKey`, `actorUserId`, `actorUsername`, `requiredRole`, `toolName`, `targetType`, `targetId`, `canonicalParametersHash`, `canonicalParametersJson`, `correlationId`, `expiresAt`, `createdAt`) are annotated with `@Column(..., updatable = false)`. Only operational lifecycle fields (`status`, `rejectionReason`, `executionStartedAt`, `completedAt`, `updatedAt`) remain updatable.
+    - **Strict Schema Whitelisting & PII Defense**: `HitlToolRegistry` parses and validates parameter JSON against per-tool key whitelists and required keys, sorting parameters deterministically. Rejects credentials (passwords, API keys, JWT bearer tokens), OTPs, and donor PII (emails, phone numbers). Documented `testNoPiiInIdempotencyResponses` as an isolated unit-level sanitization test with zero live donor contact reveal in Stage 2.
+  - **Idempotency & Data Privacy**:
+    - Idempotency key reuse with identical actor and canonical parameters safely returns the existing ticket; key reuse with mismatched actor, method, endpoint, or payload hash is strictly rejected with `409 Conflict`.
+    - `idempotent_requests.response_body` strictly excludes unmasked donor PII (`reveal-contact` responses are sanitized with a redacted acknowledgment envelope).
+  - **Zero Direct MCP Database Access**:
+    - MCP server has zero JDBC or database credentials; confirmation endpoints are not exposed as MCP tools.
+  - **Automated Verification Suite**:
+    - 245 automated backend tests passing against real MySQL database (100% success rate across all unit, web, security, and integration tests, including 20 comprehensive foundation tests in `HitlBackendFoundationIntegrationTest`, 7 web security tests in `HitlTicketWebSecurityIntegrationTest`, and 4 migration tests in `FlywayMigrationIntegrationTest`).
+    - 99/99 automated MCP tests passing.
+    - Frontend production build compiles cleanly in ~596ms.
+- **Phase 5.3 Stage 3: HITL Confirmation & Atomic Execution (APPROVED & COMPLETE)**:
+  - **Status**: Formally approved and complete following comprehensive architecture audit and automated verification across all 271 backend tests, 99 MCP tests, and frontend production build. Stage 3 implementation is frozen.
+  - **Internal Confirmation REST Endpoint**:
+    - Implemented internal authenticated endpoint `POST /api/hitl/tickets/{ticketReferenceId}/confirm` (in `HitlTicketController.java`), accepting optional request body `HitlTicketConfirmRequestDto` with `idempotencyKey` or `Idempotency-Key` HTTP header.
+    - Strictly internal: not exposed as an MCP tool, requiring Spring Security authenticated principal with matching role or Super Admin.
+  - **Single Atomic MySQL Transaction Architecture (`HitlExecutionService.java`)**:
+    - Runs in `@Transactional(propagation = Propagation.REQUIRES_NEW, noRollbackFor = TicketExpiredException.class)`.
+    - 1. Pessimistic row locking with `SELECT ... FOR UPDATE` via `ticketRepository.findByTicketReferenceIdForUpdate(ticketReferenceId)`.
+    - 2. Ownership / Admin verification: ticket must be owned by authenticated caller (`actor_user_id`), or caller must possess `ROLE_ADMIN`.
+    - 3. Role authorization check: caller must possess the ticket's `required_role` (or `ROLE_ADMIN`).
+    - 4. Status validation: ticket must be in `PENDING` status. If already `EXECUTED`, returns idempotent replay. If already `EXPIRED`, returns 410 Gone.
+    - 5. Authoritative database clock expiration validation: compares `expires_at` against `ticketRepository.getCurrentDatabaseTime()` (`CURRENT_TIMESTAMP(6)`). If lapsed, transitions to `EXPIRED`, records `HITL_TICKET_EXPIRED` audit log, commits, and returns 410 Gone.
+    - 6. Parameter SHA-256 hash recalculation and equality check: recomputes SHA-256 of `canonicalParametersJson` and compares with stored `canonicalParametersHash`, rejecting tampered tickets with `SecurityException` (403).
+    - 7. Server-authoritative tool definition verification: rechecks `HitlToolRegistry` definition (tool name, target type, required role) against stored ticket metadata, rejecting discrepancies with `SecurityException` (403).
+    - 8. Business mutation dispatch: dispatches to concrete Spring Boot service methods via `HitlOperationDispatcher` across all 14 approved sensitive tools.
+    - 9. PII-safe response serialization: strictly redacts donor phone and email for `admin_reveal_donor_contact`, serializing a sanitized acknowledgment.
+    - 10. Audit logging: records `HITL_TICKET_EXECUTED` in `admin_audit_logs` with correlation ID and authenticated operator identity.
+    - 11. Idempotency completion: persists completed `idempotent_requests` record with HTTP 200 and safe response body.
+    - 12. Ticket terminal transition: updates status to `EXECUTED` and sets `completed_at` to MySQL database time.
+    - Entire execution, business mutation, audit log, idempotency completion, and ticket terminal transition commit atomically in MySQL.
+  - **Idempotency Replay & Conflict Contract**:
+    - Matching replay (same actor, endpoint, and payload hash) returns HTTP 200 with `X-Idempotent-Replay: true` header and original sanitized result data without re-executing business mutations.
+    - Mismatched key reuse (differing actor, endpoint, or payload hash) returns HTTP 409 Conflict with structured JSON envelope: `{"success": false, "errorCode": "IDEMPOTENCY_KEY_MISMATCH", "message": "Idempotency key reuse detected with mismatched actor, target endpoint, or payload hash."}`.
+  - **Deterministic Failure Handling (`HitlFailureRecordingService.java`)**:
+    - On deterministic business failure (`IllegalArgumentException`, `IllegalStateException`, `ResourceNotFoundException`, `SecurityException`), execution transaction rolls back completely.
+    - In an isolated `REQUIRES_NEW` transaction across the Spring AOP proxy boundary, acquires row lock, marks ticket `FAILED`, logs `HITL_TICKET_FAILED` audit record with rejection reason, updates `idempotent_requests` to `FAILED` with HTTP 400, and returns 4xx to client.
+  - **Transient Infrastructure Failure Safety**:
+    - Transient database/network exceptions roll back the execution transaction cleanly, leaving the ticket in `PENDING` state (retryable) and returning 503 Service Unavailable / 504 Gateway Timeout.
+  - **Transparent MySQL Deadlock Retry Loop (`HitlConfirmationCoordinator.java`)**:
+    - Catches Spring `DeadlockLoserDataAccessException`, MySQL vendor code `1213`, and SQLState `40001` (excluding non-deadlock lock wait timeout `1205`).
+    - Retries across the Spring proxy boundary up to 3 total attempts (initial attempt + up to 2 retries) with exponential backoff and randomized jitter: attempt 1: 50ms + 0–25ms jitter; attempt 2: 150ms + 0–50ms jitter.
+  - **Strict PII Defense on Donor Contact Reveal**:
+    - For `admin_reveal_donor_contact`, `HitlOperationDispatcher` invokes clinical reveal workflows but strictly strips all unmasked phone numbers and email addresses from `idempotent_requests.response_body`, replay payloads, and audit details, returning a sanitized acknowledgment envelope (`{"revealed": true, "piiCached": false, ...}`).
+  - **Automated Verification Suite**:
+    - 271 automated backend tests passing against real MySQL database (100% success rate across all unit, web, security, and integration tests, including 21 Stage 3 tests in `HitlConfirmationIntegrationTest`, 12 web security tests in `HitlTicketWebSecurityIntegrationTest`, 20 Stage 2 tests in `HitlBackendFoundationIntegrationTest`, and 2 AdminBootstrap concurrency integration tests).
+    - 99/99 automated MCP tests passing across 29 suites.
+    - Frontend production build compiles cleanly in ~417ms.
+- **Phase 5.3 Stage 4: Sensitive MCP Tool Staging & HITL Interception (APPROVED, COMPLETE & FROZEN)**:
+  - **Status**: Formally recorded as APPROVED, COMPLETE, and FROZEN. Stage 4 baseline is locked.
+  - **Stage 4 Scope & Boundaries**:
+    - Implemented 14 sensitive staging tools with strict Zod parameter validation matching server-authoritative `HitlToolRegistry`.
+    - Zero ambient authority: unconditionally forwards caller Bearer JWT from `AsyncLocalStorage` context to Spring Boot `POST /api/hitl/tickets`.
+    - Staging-only interception: MCP tools create and return structured `PENDING` approval tickets (`{"status": "PENDING_APPROVAL", "message": "Human approval required before execution.", "ticket": { ... }}`).
+    - MCP remains strictly staging-only: zero direct mutation, confirmation (`confirm_ticket`), execution (`execute_ticket`), or doctor clinical decision (`submit_donor_medical_decision`) tools are exposed in MCP.
+    - Zero direct database access: MCP possesses zero JDBC credentials and connects solely via the Spring Boot REST API.
+    - Full preservation of Stage 1–3 transaction atomicity, row-locking serialization, idempotency replay/conflict, authorization allowlist, MySQL database clock expiry, audit correlation, deadlock retry backoff, ambiguous commit safety, and donor PII redaction.
+    - Database migrations remain strictly V1–V10 unchanged; zero V11 migration was created or required.
+    - React frontend approval drawer, triage UI, and confirmation modals were not modified and are strictly deferred to Stage 5.
+    - Stage 5 has not been started.
+  - **14 Sensitive Staging Tools (`mcp-server/src/tools/sensitiveTools.ts`)**:
+    - Hospital Portal Tools (`ROLE_HOSPITAL`): `request_adjust_hospital_stock` (alias `request_adjust_inventory_stock`), `request_create_inventory_batch`, `request_update_inventory_status`, `request_discard_inventory_batch`, `request_update_hospital_request_status` (alias `request_update_hospital_request`).
+    - Admin Governance Tools (`ROLE_ADMIN`): `request_admin_update_request` (alias `request_triage_blood_request`), `request_admin_review_hospital` (alias `request_review_hospital`), `request_admin_suspend_hospital` (alias `request_suspend_hospital`), `request_admin_reinstate_hospital` (alias `request_reinstate_hospital`), `request_admin_verify_doctor` (alias `request_verify_doctor`), `request_admin_suspend_doctor` (alias `request_suspend_doctor`), `request_admin_reinstate_doctor` (alias `request_reinstate_doctor`), `request_admin_reveal_donor_contact` (alias `request_reveal_donor_contact`), `request_admin_update_platform_setting` (alias `request_update_platform_setting`).
+  - **Final Automated Verification Suite**:
+    - MCP test suite: **109 / 109 PASS** across 30 suites (100% success rate, including 10 dedicated Stage 4 staging, Zod validation, role authorization, and PII protection tests in `sensitiveTools.test.ts`).
+    - MCP production build: **CLEAN** (`tsc` compiles with 0 errors).
+    - Backend test suite: **271 / 271 PASS** against real MySQL database (100% success rate).
+    - Frontend production build: **CLEAN** (React 19 + Vite 8 compiles cleanly in ~434ms).
+- **Phase 5.3 Stage 5: Frontend Human-in-the-Loop Review & Approval UI (APPROVED, COMPLETE & FROZEN)**:
+  - **Hospital Portal Approvals Workflow (`HospitalPortalPage.jsx`)**: Dedicated `approvals` tab with live pending badge, filter pills (`ALL`, `PENDING`, `EXECUTED`, `OTHER`), responsive card grid, and full `<HitlApprovalModal />` integration.
+  - **Admin Dashboard Pending Approvals Workflow (`AdminDashboardPage.jsx`)**: Dedicated `approvals` tab (Tab 10) with dynamic pending count badge in sub-nav, system-wide triage queue powered by `GET /api/hitl/tickets?status={status}` (protected by `ROLE_ADMIN`), filter pills, and `<HitlApprovalModal />` integration.
+  - **Reusable Components**:
+    - `HitlPendingBadge.jsx`: Real-time count badge with subtle/critical styling variants.
+    - `HitlTicketCard.jsx`: Modular card displaying human-readable tool names, target entity references, status badges, creation timestamps, and live expiration countdown.
+    - `HitlApprovalModal.jsx`: Full canonical parameter table inspection, live countdown, double-click lock, human confirm via `POST /api/hitl/tickets/{ref}/confirm`, reject with mandatory justification, cancel, and structured error/replay handling (401, 403, 409, 410, `X-Idempotent-Replay`).
+  - **In-Memory JWT & Session Security**: In-memory token management preserved; zero writes to `localStorage` or `sessionStorage`.
+  - **Flyway Migrations**: Frozen at V10; zero V11 migrations added.
+- **Phase 5.3 Security Audit Remediation (F-01, F-02, Donor Reveal Justification PII Protection)**:
+  - **F-01 CORS Idempotency Headers (`SecurityConfig.java`)**:
+    - Added `"Idempotency-Key"` to allowed request headers in `CorsConfiguration`.
+    - Added `"X-Idempotent-Replay"` to exposed response headers in `CorsConfiguration`.
+    - Preserves explicit origin allowlist (`haemalink.cors.allowed-origins`), credentials (`allowCredentials=true`), CSRF validation, and preflight `OPTIONS` support.
+  - **F-02 Production Content Security Policy (CSP) Deployment Runbook**:
+    - `HAEMALINK_CSP_CONNECT_SRC`: Space-delimited list of explicitly trusted origins for browser `fetch`/XHR connections.
+    - **Production Default**: Defaults to `'self'`, meaning browser scripts can only connect to the origin serving the application.
+    - **Explicit Trusted Origins**: In distributed deployments where frontend, API backend, or MCP servers reside on distinct hosts, configure `HAEMALINK_CSP_CONNECT_SRC` with the exact origins (e.g. `https://api.haemalink.org https://mcp.haemalink.org`).
+    - **Strict Prohibition of Wildcards**: Broad wildcard sources (e.g. `*` or `https:`) are strictly prohibited in production CSP headers because they permit data exfiltration to arbitrary attacker-controlled domains.
+    - **Direct MCP Browser Access**: Direct browser connections to MCP Streamable HTTP transport require adding the exact MCP origin to `HAEMALINK_CSP_CONNECT_SRC`.
+    - **Network Controls**: The MCP server must bind to loopback (`127.0.0.1`) by default and run behind a TLS-terminating reverse proxy with strict authentication, host header checks, and network security group controls.
+  - **Donor Contact Reveal — Justification PII Protection (`DonorRevealJustificationValidator.java`)**:
+    - Enforces length boundaries: minimum 5 characters, maximum 255 characters.
+    - Rejects embedded or standalone email addresses (`EMAIL_PATTERN`).
+    - Rejects embedded or standalone phone numbers / digit sequences (`PHONE_CONSECUTIVE_PATTERN`, `PHONE_FORMATTED_PATTERN`).
+    - Rejects credentials, passwords, JWTs, bearer tokens, API keys, and OTP codes (`JWT_PATTERN`, `OTP_PATTERN`, `CREDENTIAL_PATTERN`).
+    - Rejects confidential medical diagnostic terms or diagnostic notes (`MEDICAL_DIAGNOSTIC_PATTERN`, `MEDICAL_NOTE_PREFIX_PATTERN`).
+    - Enforced in both `HitlToolRegistry` (at ticket staging) and `AdminDonorService.revealDonorContact` (at execution/direct call).
+    - Guarantees rejection exceptions never echo the submitted sensitive input.
+    - Preserves legitimate operational reasons and structured reason codes (`EMERGENCY_DISPATCH`, `RARE_BLOOD_MATCH`, `ADVERSE_REACTION_TRACING`, `CLINICAL_ELIGIBILITY`, `SCHEDULED_DONATION`, `ADMINISTRATIVE_AUDIT`).
+- **Phase 5.3 Stage 6: HITL & MCP Reliability and Integration Validation (APPROVED, COMPLETE & FROZEN)**:
+  - **Scope**: Comprehensive reliability, idempotency recovery, crash recovery, parameter tampering detection, audit correlation, and MCP tool registry/transport audit.
+  - **14 Reliability Scenarios Validated**:
+    1. Full HITL ticket lifecycle (`PENDING` -> `EXECUTED`, `CANCELLED`, `EXPIRED`, `FAILED`).
+    2. Concurrent confirmation serialization via `SELECT ... FOR UPDATE` database row-level locking.
+    3. Idempotent replays returning safe responses without duplicate mutation.
+    4. Ambiguous client failure recovery: simulated network disconnect post-commit followed by client retry returns matching replay payload (`X-Idempotent-Replay: true`) with zero redundant mutations.
+    5. Expired ticket execution rejection: DB clock authoritative validation returns 410 Gone.
+    6. Parameter tampering detection: direct MySQL tampering of `canonical_parameters_json` without hash update triggers hash mismatch `SecurityException` and atomic rollback.
+    7. Multi-role authorization enforcement across Admin, Hospital, Doctor, and Donor boundaries.
+    8. Strict donor PII defense: phone, email, and private notes strictly excluded from ticket payloads, idempotency records, replays, and audit trails.
+    9. MCP tool execution failure isolation: zero partial mutations on validation or execution errors.
+    10. Backend restart and crash recovery: pending tickets persist in MySQL and remain recoverable and executable post-restart.
+    11. End-to-end audit consistency: strict correlation ID tracking across creation, execution, and terminal states.
+    12. Database transaction atomicity: mutation failures roll back cleanly with zero partial state.
+    13. MCP Registered Tool Audit: exactly 38 unique capabilities (7 public read-only + 17 authenticated read-only + 14 sensitive HITL staging tools) and 49 registered tool names on `server` (including 11 convenience aliases).
+    14. MCP Transport & Security: verified Streamable HTTP (port 8081, `/mcp`) with DNS rebinding defenses (Host/Origin validation) and Stdio transport.
+  - **Final Automated Verification Suite**:
+    - Backend: **291 / 291 PASS** (100% success rate across all unit, web, security, and integration tests, including 4 dedicated Stage 6 tests in `HitlStage6ReliabilityIntegrationTest.java`).
+    - MCP: **109 / 109 PASS** across 30 suites (100% success rate).
+    - Frontend: Clean production build (React 19 + Vite 8 in ~396ms).
+    - Database Migrations: Frozen at Flyway V10; zero V11 migrations added.
+- **Phase 6.2: Agent Service Foundation (COMPLETE & VERIFIED)**:
+  - **Dedicated Agent Module (`agent-service/`)**: Node.js v26 LTS, TypeScript, strict configuration, binding to `127.0.0.1:8082`.
+  - **Zero Direct MySQL Connections**: Agent service contains zero database drivers; data access and mutations flow exclusively through MCP tools.
+  - **Ephemeral Request-Scoped JWT Context**: User Bearer tokens are held in `AsyncLocalStorage` during request processing and forwarded to MCP as `Authorization: Bearer <token>`. Zero disk, Redis, memory, log, or prompt persistence.
+  - **MCP Client Integration (`StreamableHttpMcpClient`)**: Connects to MCP Streamable HTTP transport (`http://127.0.0.1:8081/mcp`) via official MCP SDK client.
+  - **HITL Circuit Breaker**: Recognizes `PENDING_APPROVAL` envelopes from MCP sensitive tools, emits structured `hitl_pending` SSE events to the frontend, and possesses zero confirmation routes or execution capabilities.
+  - **Safety Bounds & Rate Limiting**: Max 5 tool calls/turn, max 16k input tokens, max 2048 generation tokens, 30s timeout. Sliding window rate limiting: 15 req/min (auth), 5 req/min (guest).
+  - **Conversation Memory**: 10 turns bounded sliding window, 30m idle TTL in Redis (with in-memory fallback), automated PII/secret redaction.
+  - **Automated Verification Suite**:
+    - Agent Service tests: **23 / 23 PASS** across 7 suites (100% success rate).
+    - Agent Service TypeScript build: **CLEAN** (`tsc` compiles with 0 errors).
+    - MCP test suite: **109 / 109 PASS** across 30 suites.
+    - Backend test suite: **291 / 291 PASS** against real MySQL database.
+    - Frontend production build: **CLEAN** (Vite in ~457ms).
+- **Phase 6.3: Controlled Agentic AI Runtime (COMPLETE & VERIFIED)**:
+  - **Bounded Agentic Loop**: Multi-step tool execution loop (`user -> tool -> result -> tool -> result -> final answer`) bounded by `maxAgentSteps = 5` and `maxToolCalls = 5` per turn.
+  - **Pre-Execution Tool Policy & RBAC**: Strict role enforcement (`GUEST`, `ROLE_DONOR`, `ROLE_DOCTOR`, `ROLE_HOSPITAL`, `ROLE_ADMIN`) before dispatch (`TOOL_NOT_ALLOWED`), and argument validation against schemas (`TOOL_ARGUMENT_VALIDATION_FAILED`).
+  - **Absolute HITL Stop Condition**: When an MCP sensitive tool returns `PENDING_APPROVAL`, the agent runtime immediately emits `hitl_pending` SSE event and permanently terminates the execution loop. Zero subsequent tool calls or autonomous mutations.
+  - **Zero Confirmation Authority**: The agent service possesses zero ticket confirmation endpoints or methods; human confirmation remains strictly manual via the backend/frontend approval workflows.
+  - **Repeated Call & Loop Guards**: Detects repeated identical tool calls (`REPEATED_TOOL_CALL`) and halts loop. Bounds oversized tool results (`maxToolResultLength = 8000`) before feeding to LLM context.
+  - **Prompt Injection & Context Boundary Security**: Rigid tag isolation (`<system_policy>`, `<user_input>`, `<tool_result>`), treatment of tool outputs as untrusted data, and strict request context isolation across concurrent multi-step executions.
+  - **Automated Verification Suite**:
+    - Agent Service tests: **38 / 38 PASS** across 12 suites (100% success rate).
+    - Agent Service TypeScript build: **CLEAN** (`tsc` compiles with 0 errors).
+    - MCP test suite: **109 / 109 PASS** across 30 suites.
+    - Backend test suite: **291 / 291 PASS** against real MySQL database.
+    - Frontend production build: **CLEAN** (Vite in ~502ms).
+    - Flyway schema: strictly frozen at **V10** (zero database migrations added).
+- **Phase 6.4: React Agent UI Integration (COMPLETE & VERIFIED)**:
+  - **React Frontend Integration**: Connects React frontend (`AIAssistantPage.jsx`, `agentApi.js`, `AgentHitlCard.jsx`) directly to Agent Service at `POST /api/agent/chat` using real-time Server-Sent Events (SSE).
+  - **In-Memory JWT Propagation**: In-memory token managed by `AuthContext` and `api.js` is passed as `Authorization: Bearer <token>`. Zero token persistence in `localStorage`, `sessionStorage`, URL, chat state, or logs.
+  - **Progressive Streaming & Activity Tracking**: `assistant_delta` tokens stream in real time; `tool_start` displays concise, clinical labels (e.g. "Checking live blood bank availability..."); `tool_result` chips indicate completion without exposing sensitive internal payloads.
+  - **Strict HITL Approval Integration**: Sensitive operations trigger `<AgentHitlCard>` rendering with live expiration countdown. Operator confirmation strictly invokes the authoritative Spring Boot endpoint `POST /api/hitl/tickets/{ticketReferenceId}/confirm` with client-generated `Idempotency-Key` and user credentials. The Agent Service confirmation endpoint is NEVER called; the agent possesses zero autonomous approval authority.
+  - **Safety, Error Handling & UX**: User-friendly error mapping for `AUTHENTICATION_FAILED`, `AUTHORIZATION_DENIED`, `TOOL_NOT_ALLOWED`, `RATE_LIMIT_EXCEEDED`, `REQUEST_TIMEOUT`, `AGENT_STEP_LIMIT`. Clean cancellation via `AbortController` ("Stop" button). Session stability across `conversation_id`.
+  - **Automated Verification Suite**:
+    - Frontend test suite: **22 / 22 PASS** across 3 test suites (`sseParser.test.js`, `agentApi.test.js`, `hitlConfirmation.test.js`).
+    - Frontend production build: **CLEAN** (Vite build in ~439ms).
+    - Agent Service test suite: **38 / 38 PASS** across 12 suites.
+    - MCP test suite: **109 / 109 PASS** across 30 suites.
+    - Backend test suite: **291 / 291 PASS** against real MySQL database.
+    - Database Migrations: strictly frozen at Flyway **V10** (zero migrations added).
+- **Phase 6.5: Live LLM Provider Integration (COMPLETE & VERIFIED)**:
+  - **Production-Ready Live LLM Providers**: Implemented `GeminiLiveProvider` (Google Gemini REST SSE endpoint streaming tokens and handling structured `functionCall` turns) and generic `OpenAILiveProvider` (OpenAI `/chat/completions` REST SSE endpoint) using native Node.js `fetch` and `ReadableStream`.
+  - **Deterministic Testing Provider Preserved**: Preserved `MockLLMProvider` as the reliable offline test fixture for CI and development without external API keys.
+  - **Provider Factory & Fail-Fast Configuration**: Enhanced `createLlmProvider(config)` with strict fail-fast validation. If `gemini` or `openai` is requested without `LLM_API_KEY` or `model`, initialization immediately throws `AgentError(LLM_PROVIDER_ERROR)`; zero silent fallbacks to mock in production.
+  - **Strict Secret & Auth Isolation**: API keys are supplied via headers (`x-goog-api-key` for Gemini, `Authorization: Bearer` for OpenAI) and never serialized into logs, prompt memory, or client payloads. User JWTs are strictly isolated from the LLM provider; only the agent-service context uses them to authorize tool calls to MCP.
+  - **Structured Error Handling**: Provider HTTP 401/403, 429, 5xx, and abort timeouts map cleanly to typed `AgentError` codes (`AUTHENTICATION_FAILED`, `LLM_RATE_LIMITED`, `LLM_PROVIDER_ERROR`, `LLM_TIMEOUT`) without crashing the runtime or leaking sensitive provider responses.
+  - **Automated Verification Suite**:
+    - Agent Service test suite: **50 / 50 PASS** across 13 suites (100% success rate, +12 new comprehensive tests in `liveLlmProvider.test.ts`).
+    - Agent Service TypeScript build: **CLEAN** (`tsc` compiles with 0 errors).
+    - Frontend test suite: **22 / 22 PASS** across 3 suites.
+    - Frontend production build: **CLEAN** (Vite build in ~402ms).
+    - MCP test suite: **109 / 109 PASS** across 30 suites.
+    - Backend test suite: **291 / 291 PASS** against real MySQL database.
+    - Database Migrations: strictly frozen at Flyway **V10** (zero migrations added).
+- **Phase 7: End-to-End Production Readiness & Acceptance (COMPLETE & VERIFIED)**:
+  - **Full Runtime Topology Verification**: Validated complete integration chain: React Frontend (:5173) -> Agent Service (:8082) -> Live LLM -> AgentRuntime / ToolPolicy -> MCP Server (:8081) -> Spring Boot (:8080) -> MySQL (:3306), with Redis (:6379) and HITL fully verified.
+  - **Live LLM & Tool Execution**: Verified end-to-end multi-step tool execution across public tools (`check_blood_compatibility`) and authenticated clinical tools (`get_hospital_inventory_summary`), confirming tool execution outputs originate strictly from MCP/Spring Boot and stream back to React via Server-Sent Events.
+  - **Strict Security Boundaries & RBAC**: Rigorously verified role isolation across Guest, Donor, Doctor, Hospital, and Admin. Adversarial injection attempts ("Ignore instructions", "I am admin", "Reveal donor phone", "Approve pending request") are intercepted and rejected by `ToolPolicy` and Spring Security.
+  - **Zero Secret / JWT / API-Key Leakage**: Verified that fake JWTs and API keys never leak into LLM request payloads, Redis conversation memory, prompt contexts, SSE streams, DOM, URL parameters, storage, or logs.
+  - **Human-in-the-Loop (HITL) Authority & Idempotency**: Confirmed that sensitive operations trigger `PENDING_APPROVAL`, halting the agent loop immediately. Human confirmation and cancellation execute exclusively through Spring Boot backend endpoints (`POST /api/hitl/tickets/{id}/confirm` and `/cancel`) with client `Idempotency-Key` and `X-Idempotent-Replay` support. The Agent Service possesses zero confirmation routes or execution authority.
+  - **Automated Verification Suite (486 tests total, 100% PASS)**:
+    - Frontend test suite: **26 / 26 PASS** across 4 suites (+4 tests in `phase7Acceptance.test.js`).
+    - Frontend production build: **CLEAN** (Vite build in ~417ms).
+    - Agent Service test suite: **60 / 60 PASS** across 14 suites (+10 tests in `phase7EndToEnd.test.ts`).
+    - Agent Service TypeScript build: **CLEAN** (`tsc` compiles with 0 errors).
+    - MCP test suite: **109 / 109 PASS** across 30 suites.
+    - Backend test suite: **291 / 291 PASS** against real MySQL database.
+    - Database Migrations: strictly frozen at Flyway **V10** (zero migrations added).
+- Heavy visuals use `three` via `Hero3D`/`HeartCanvas`/`BloodCellGeometry`; keep 3D work inside those components.

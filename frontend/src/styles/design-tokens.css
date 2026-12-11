@@ -1,0 +1,54 @@
+:root {
+  /* Brand Colors */
+  --crimson-primary: #c51636;
+  --crimson-vibrant: #e11d48;
+  --crimson-dark: #881337;
+  --crimson-deep: #4c0519;
+  --crimson-light: #ffe4e6;
+  --crimson-subtle: #fff1f2;
+  
+  /* Gradients */
+  --grad-primary: linear-gradient(135deg, #e11d48 0%, #c51636 50%, #9f1239 100%);
+  --grad-crimson-glow: radial-gradient(circle, rgba(225, 29, 72, 0.22) 0%, rgba(225, 29, 72, 0) 70%);
+  --grad-surface-soft: linear-gradient(180deg, rgba(255, 255, 255, 0.95) 0%, rgba(255, 245, 247, 0.85) 100%);
+  --grad-badge-emergency: linear-gradient(135deg, #ef4444 0%, #b91c1c 100%);
+
+  /* Neutral & Dark Charcoal */
+  --bg-main: #ffffff;
+  --bg-alt: #fcfbfa;
+  --bg-canvas: #faf9f8;
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --text-light: #94a3b8;
+
+  /* Glassmorphism */
+  --glass-bg: rgba(255, 255, 255, 0.72);
+  --glass-bg-hover: rgba(255, 255, 255, 0.88);
+  --glass-border: rgba(197, 22, 54, 0.12);
+  --glass-border-hover: rgba(197, 22, 54, 0.35);
+  --glass-shadow: 0 20px 40px -15px rgba(225, 29, 72, 0.08), 0 0 1px 1px rgba(255, 255, 255, 0.8) inset;
+  --glass-shadow-hover: 0 25px 50px -12px rgba(225, 29, 72, 0.18), 0 0 2px 1px rgba(225, 29, 72, 0.2) inset;
+  --glass-blur: blur(16px);
+
+  /* Elevation Shadows */
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 8px 24px -4px rgba(197, 22, 54, 0.08);
+  --shadow-lg: 0 20px 32px -8px rgba(197, 22, 54, 0.14);
+  --shadow-crimson-glow: 0 10px 25px -3px rgba(197, 22, 54, 0.4);
+
+  /* Typography */
+  --font-body: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-display: 'Space Grotesk', 'Plus Jakarta Sans', sans-serif;
+
+  /* Transitions */
+  --transition-fast: 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  --transition-smooth: 0.32s cubic-bezier(0.16, 1, 0.3, 1);
+  --transition-slow: 0.55s cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Radius */
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-full: 9999px;
+}
