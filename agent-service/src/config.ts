@@ -31,6 +31,7 @@ export interface AgentServiceConfig {
   llmTimeoutMs: number;
   llmMinIntervalMs: number;
   geminiThinkingBudget?: number;
+  geminiThinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH';
   syntheticOnlyMode: boolean;
   geminiApiKey?: string;
   geminiModel: string;
@@ -150,7 +151,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
   const llmProviderExplicit = rawProvider.length > 0;
   const llmProvider = rawProvider || 'unconfigured';
   const llmApiKey = env.LLM_API_KEY || env.GEMINI_API_KEY;
-  const llmModel = env.LLM_MODEL || env.AGENT_GEMINI_MODEL || (llmProvider === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash');
+  const llmModel = env.LLM_MODEL || env.AGENT_GEMINI_MODEL || (llmProvider === 'openai' ? 'gpt-4o-mini' : 'gemini-3.8-flash');
   const llmBaseUrl = env.LLM_BASE_URL || env.AGENT_LLM_BASE_URL;
   const llmTimeoutMs = parseInt(env.LLM_TIMEOUT_MS || env.AGENT_LLM_TIMEOUT_MS || env.AGENT_REQUEST_TIMEOUT_MS || '30000', 10);
   const isTestRuntime = env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
@@ -162,6 +163,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
   const parsedThinkingBudget =
     rawThinkingBudget !== undefined && rawThinkingBudget !== '' && !Number.isNaN(Number(rawThinkingBudget))
       ? parseInt(rawThinkingBudget, 10)
+      : undefined;
+  // Gemini 3.x replaces the numeric thinking budget with a string effort level.
+  // Only the values supported by both Gemini 3.8 Flash and 3.5 Flash-Lite are accepted.
+  const rawThinkingLevel = (env.GEMINI_THINKING_LEVEL || env.AGENT_GEMINI_THINKING_LEVEL || '').trim().toUpperCase();
+  const geminiThinkingLevel =
+    rawThinkingLevel === 'LOW' || rawThinkingLevel === 'MEDIUM' || rawThinkingLevel === 'HIGH'
+      ? (rawThinkingLevel as 'LOW' | 'MEDIUM' | 'HIGH')
       : undefined;
   const syntheticOnlyMode = env.AGENT_SYNTHETIC_ONLY
     ? env.AGENT_SYNTHETIC_ONLY === 'true'
@@ -199,6 +207,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentServiceCo
     llmTimeoutMs,
     llmMinIntervalMs: Number.isNaN(llmMinIntervalMs) ? 0 : Math.max(0, llmMinIntervalMs),
     geminiThinkingBudget: parsedThinkingBudget,
+    geminiThinkingLevel,
     syntheticOnlyMode,
     geminiApiKey,
     geminiModel,

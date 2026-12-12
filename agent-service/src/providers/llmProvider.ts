@@ -9,6 +9,12 @@ export interface ToolCall {
   name: string;
   arguments: Record<string, unknown>;
   thoughtSignature?: string;
+  /**
+   * Tracks where `id` came from. Gemini 3.x and OpenAI supply a provider-generated
+   * call identifier that must be echoed back verbatim. Locally generated fallback
+   * identifiers (legacy Gemini 1.x/2.x streams without an id) are marked 'synthetic'.
+   */
+  idSource?: 'provider' | 'synthetic';
 }
 
 export interface ToolResult {
@@ -259,6 +265,38 @@ export function sanitizeSchemaForGemini(schema: any): Record<string, any> {
 }
 
 /**
+ * Gemini `finishReason` values that indicate the response was blocked, truncated by
+ * a safety/policy filter, or structurally invalid. These must surface as typed errors
+ * instead of silently degrading into an empty successful completion.
+ */
+const GEMINI_FAILED_FINISH_REASONS = new Set([
+  'SAFETY',
+  'RECITATION',
+  'LANGUAGE',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII',
+  'MALFORMED_FUNCTION_CALL',
+  'MALFORMED_RESPONSE',
+  'MISSING_THOUGHT_SIGNATURE',
+  'UNEXPECTED_TOOL_CALL',
+  'TOO_MANY_TOOL_CALLS',
+  'IMAGE_SAFETY',
+  'IMAGE_PROHIBITED_CONTENT',
+  'IMAGE_OTHER',
+  'IMAGE_RECITATION',
+  'ESCALATION',
+  'PUP_LIMITED_DISABLED',
+]);
+
+interface GeminiStreamState {
+  sawCandidate: boolean;
+  sawUsableContent: boolean;
+  malformedChunks: number;
+  finishReason?: string;
+}
+
+/**
  * Production Google Gemini Live LLM Provider.
  * Connects directly to Google Generative Language REST API via streaming SSE.
  */
@@ -268,7 +306,19 @@ export class GeminiLiveProvider implements ILlmProvider {
 
   constructor(private config: AgentServiceConfig) {}
 
-  private *extractSseBlockChunks(block: string): Iterable<LlmStreamChunk> {
+  /**
+   * Gemini 3.x uses a different generation and function-call contract than 1.x/2.x.
+   * The model identifier is the only reliable discriminator available before the call.
+   */
+  private isGemini3OrNewer(): boolean {
+    const normalizedModel = (this.config.llmModel || '').trim().toLowerCase();
+    return /^gemini-(?:[3-9]|\d{2,})(?:\.|$|-)/.test(normalizedModel);
+  }
+
+  private *extractSseBlockChunks(
+    block: string,
+    state: GeminiStreamState
+  ): Iterable<LlmStreamChunk> {
     if (!block.trim()) return;
 
     const lines = block.split(/\r?\n/);
@@ -286,14 +336,44 @@ export class GeminiLiveProvider implements ILlmProvider {
     try {
       parsed = JSON.parse(dataStr);
     } catch {
-      return; // Skip malformed chunks safely
+      // Track malformed chunks so a totally unreadable stream fails closed at end-of-stream
+      // instead of being reported as a successful empty completion.
+      state.malformedChunks++;
+      return;
     }
 
-    const candidates = parsed.candidates || [];
+    // Prompt-level safety/policy block: no candidates are returned for this case.
+    const blockReason = typeof parsed?.promptFeedback?.blockReason === 'string'
+      ? parsed.promptFeedback.blockReason
+      : undefined;
+    if (blockReason) {
+      throw new AgentError(
+        AgentErrorCode.LLM_PROVIDER_ERROR,
+        `Gemini blocked the request (reason: ${Sanitizer.redactSensitive(blockReason)}).`,
+        false
+      );
+    }
+
+    const candidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
     for (const cand of candidates) {
-      const parts = cand.content?.parts || [];
+      state.sawCandidate = true;
+
+      const finishReason = typeof cand?.finishReason === 'string' ? cand.finishReason.toUpperCase() : undefined;
+      if (finishReason && finishReason !== 'FINISH_REASON_UNSPECIFIED') {
+        state.finishReason = finishReason;
+      }
+      if (finishReason && GEMINI_FAILED_FINISH_REASONS.has(finishReason)) {
+        throw new AgentError(
+          AgentErrorCode.LLM_PROVIDER_ERROR,
+          `Gemini response could not be completed safely (finish reason: ${Sanitizer.redactSensitive(finishReason)}).`,
+          false
+        );
+      }
+
+      const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
       for (const part of parts) {
         if (part.text && part.thought !== true) {
+          state.sawUsableContent = true;
           yield { type: 'token', content: part.text };
         }
         if (part.functionCall) {
@@ -304,6 +384,22 @@ export class GeminiLiveProvider implements ILlmProvider {
               'Invalid tool call structure received from Gemini provider.'
             );
           }
+
+          const rawProviderId = part.functionCall.id;
+          const providerId =
+            typeof rawProviderId === 'string' && rawProviderId.trim().length > 0
+              ? rawProviderId.trim()
+              : undefined;
+          if (!providerId && this.isGemini3OrNewer()) {
+            // Gemini 3 requires a provider-supplied call id so the matching
+            // FunctionResponse can be correlated on the next turn. Never invent one.
+            throw new AgentError(
+              AgentErrorCode.LLM_PROVIDER_ERROR,
+              'Gemini 3 returned a function call without a required call identifier. The tool call cannot be correlated safely.',
+              false
+            );
+          }
+
           const thoughtSignature =
             typeof part.thoughtSignature === 'string'
               ? part.thoughtSignature
@@ -311,12 +407,14 @@ export class GeminiLiveProvider implements ILlmProvider {
                 ? part.thought_signature
                 : undefined;
 
+          state.sawUsableContent = true;
           yield {
             type: 'tool_call',
             toolCall: {
-              id: `call-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+              id: providerId || `call-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
               name,
               arguments: part.functionCall.args || {},
+              idSource: providerId ? 'provider' : 'synthetic',
               ...(thoughtSignature ? { thoughtSignature } : {}),
             },
           };
@@ -329,6 +427,7 @@ export class GeminiLiveProvider implements ILlmProvider {
     const baseUrl = (this.config.llmBaseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
     const model = encodeURIComponent(this.config.llmModel);
     const url = `${baseUrl}/v1beta/models/${model}:streamGenerateContent?alt=sse`;
+    const isGemini3OrNewer = this.isGemini3OrNewer();
 
     // 1. Separate system instructions and conversation contents
     let systemInstructionText = '';
@@ -346,12 +445,24 @@ export class GeminiLiveProvider implements ILlmProvider {
         const parts: any[] = [];
         if (msg.toolCalls && msg.toolCalls.length > 0) {
           for (const tc of msg.toolCalls) {
-            const fcPart: Record<string, any> = {
-              functionCall: {
-                name: tc.name,
-                args: tc.arguments || {},
-              },
+            const functionCall: Record<string, any> = {
+              name: tc.name,
+              args: tc.arguments || {},
             };
+            if (isGemini3OrNewer) {
+              const providerId = typeof tc.id === 'string' ? tc.id.trim() : '';
+              if (!providerId || tc.idSource === 'synthetic') {
+                throw new AgentError(
+                  AgentErrorCode.LLM_PROVIDER_ERROR,
+                  'Cannot serialize Gemini 3 function call history: the provider call identifier is missing or locally generated.',
+                  false
+                );
+              }
+              // Gemini 3 correlates the model functionCall with the client FunctionResponse
+              // using this opaque identifier. Replay it unchanged on the model turn.
+              functionCall.id = providerId;
+            }
+            const fcPart: Record<string, any> = { functionCall };
             if (tc.thoughtSignature) {
               fcPart.thoughtSignature = tc.thoughtSignature;
             }
@@ -367,12 +478,24 @@ export class GeminiLiveProvider implements ILlmProvider {
         });
       } else if (msg.role === 'tool') {
         // Gemini REST API requires role: 'user' for functionResponse turns
-        const part = {
-          functionResponse: {
-            name: msg.name || 'tool',
-            response: { output: msg.content },
-          },
+        const functionResponse: Record<string, any> = {
+          name: msg.name || 'tool',
+          response: { output: msg.content },
         };
+        if (isGemini3OrNewer) {
+          const callId = typeof msg.toolCallId === 'string' ? msg.toolCallId.trim() : '';
+          if (!callId) {
+            throw new AgentError(
+              AgentErrorCode.LLM_PROVIDER_ERROR,
+              'Cannot serialize Gemini 3 function response: the matching function call identifier is missing.',
+              false
+            );
+          }
+          // Required by the Gemini 3 generateContent contract so the response can be
+          // matched to the originating functionCall (including parallel calls).
+          functionResponse.id = callId;
+        }
+        const part = { functionResponse };
         const last = contents[contents.length - 1];
         if (
           last &&
@@ -391,21 +514,27 @@ export class GeminiLiveProvider implements ILlmProvider {
       }
     }
 
-    // Build Gemini request body
+    // Build Gemini request body.
+    // Gemini 3.x deprecates sampling parameters (temperature/top_p/top_k) and replaces
+    // the numeric thinking budget with a string thinking level. Gemini 1.x/2.x keep the
+    // legacy shape unchanged.
     const generationConfig: Record<string, any> = {
       maxOutputTokens: request.maxTokens || this.config.maxGenerationTokens || 2048,
-      temperature: request.temperature ?? 0.2,
     };
 
-    const normalizedModel = this.config.llmModel.trim().toLowerCase();
-    const isGemini3OrNewer = /^gemini-(?:[3-9]|\d{2,})(?:\.|$|-)/.test(normalizedModel);
-    if (
-      !isGemini3OrNewer &&
-      typeof this.config.geminiThinkingBudget === 'number' &&
-      this.config.geminiThinkingBudget >= 0
-    ) {
+    if (!isGemini3OrNewer) {
+      generationConfig.temperature = request.temperature ?? 0.2;
+      if (
+        typeof this.config.geminiThinkingBudget === 'number' &&
+        this.config.geminiThinkingBudget >= 0
+      ) {
+        generationConfig.thinkingConfig = {
+          thinkingBudget: this.config.geminiThinkingBudget,
+        };
+      }
+    } else if (this.config.geminiThinkingLevel) {
       generationConfig.thinkingConfig = {
-        thinkingBudget: this.config.geminiThinkingBudget,
+        thinkingLevel: this.config.geminiThinkingLevel,
       };
     }
 
@@ -577,6 +706,11 @@ export class GeminiLiveProvider implements ILlmProvider {
 
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
+    const streamState: GeminiStreamState = {
+      sawCandidate: false,
+      sawUsableContent: false,
+      malformedChunks: 0,
+    };
 
     try {
       while (true) {
@@ -588,7 +722,7 @@ export class GeminiLiveProvider implements ILlmProvider {
         buffer = blocks.pop() || '';
 
         for (const block of blocks) {
-          yield* this.extractSseBlockChunks(block);
+          yield* this.extractSseBlockChunks(block, streamState);
         }
       }
 
@@ -596,8 +730,35 @@ export class GeminiLiveProvider implements ILlmProvider {
       buffer += decoder.decode();
       if (buffer.trim()) {
         for (const block of buffer.split(/\r?\n\r?\n/)) {
-          yield* this.extractSseBlockChunks(block);
+          yield* this.extractSseBlockChunks(block, streamState);
         }
+      }
+
+      // Fail closed: a safety-blocked, empty, or unreadable response must never be
+      // surfaced to the agent runtime as a successful completion with no answer.
+      if (!streamState.sawUsableContent && streamState.malformedChunks > 0) {
+        throw new AgentError(
+          AgentErrorCode.LLM_PROVIDER_ERROR,
+          'Gemini returned a malformed or unreadable response stream.',
+          false
+        );
+      }
+      if (!streamState.sawCandidate) {
+        throw new AgentError(
+          AgentErrorCode.LLM_PROVIDER_ERROR,
+          'Gemini returned no response candidates. The request may have been blocked or the provider returned an invalid stream.',
+          false
+        );
+      }
+      if (!streamState.sawUsableContent) {
+        const reasonHint = streamState.finishReason
+          ? ` (finish reason: ${Sanitizer.redactSensitive(streamState.finishReason)})`
+          : '';
+        throw new AgentError(
+          AgentErrorCode.LLM_PROVIDER_ERROR,
+          `Gemini returned an empty response with no content or tool calls${reasonHint}.`,
+          false
+        );
       }
 
       yield { type: 'done' };
@@ -779,6 +940,7 @@ export class OpenAILiveProvider implements ILlmProvider {
           id: entry.id || `call-${Date.now()}-${idx}`,
           name: entry.name,
           arguments: parsedArgs,
+          idSource: entry.id ? 'provider' : 'synthetic',
         });
       }
       pendingToolCalls.clear();
