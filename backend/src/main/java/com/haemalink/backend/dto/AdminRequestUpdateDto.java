@@ -4,7 +4,10 @@ import jakarta.validation.constraints.Size;
 
 public class AdminRequestUpdateDto {
 
+    @Size(max = 60, message = "Status cannot exceed 60 characters")
     private String status;
+
+    @Size(max = 60, message = "Priority cannot exceed 60 characters")
     private String priority;
 
     @Size(max = 500, message = "Notes cannot exceed 500 characters")

@@ -18,6 +18,12 @@ import java.util.List;
 @Service
 public class AdminAuditService {
 
+    /** Matches {@code admin_audit_logs.operator_name VARCHAR(120)}. */
+    static final int OPERATOR_NAME_MAX_LENGTH = 120;
+
+    /** Matches {@code admin_audit_logs.details VARCHAR(1000)}. */
+    static final int DETAILS_MAX_LENGTH = 1000;
+
     private final AdminAuditLogRepository auditLogRepository;
 
     public AdminAuditService(AdminAuditLogRepository auditLogRepository) {
@@ -59,7 +65,14 @@ public class AdminAuditService {
     @Transactional
     public AdminAuditLog recordAction(String action, String targetType, String targetId, String operatorName, String correlationId, String details) {
         ResolvedOperator resolved = resolveCurrentOperator(operatorName);
-        AdminAuditLog log = new AdminAuditLog(action, targetType, targetId, resolved.actorUserId(), resolved.operatorName(), correlationId, details);
+        AdminAuditLog log = new AdminAuditLog(
+                action,
+                targetType,
+                targetId,
+                resolved.actorUserId(),
+                AuditTextTruncation.truncate(resolved.operatorName(), OPERATOR_NAME_MAX_LENGTH),
+                correlationId,
+                AuditTextTruncation.truncate(details, DETAILS_MAX_LENGTH));
         return auditLogRepository.save(log);
     }
 

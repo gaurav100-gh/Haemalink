@@ -18,6 +18,9 @@ import java.util.Optional;
 @Service
 public class HitlFailureRecordingService {
 
+    /** Matches {@code hitl_tickets.rejection_reason VARCHAR(500)}. */
+    static final int REJECTION_REASON_MAX_LENGTH = 500;
+
     private final HitlTicketRepository ticketRepository;
     private final IdempotencyService idempotencyService;
     private final AdminAuditService auditService;
@@ -47,7 +50,9 @@ public class HitlFailureRecordingService {
         if (ticket.getStatus() == HitlTicketStatus.PENDING) {
             LocalDateTime dbNow = ticketRepository.getCurrentDatabaseTime();
             ticket.setStatus(HitlTicketStatus.FAILED);
-            ticket.setRejectionReason(errorMessage != null ? errorMessage.trim() : "Execution failed");
+            ticket.setRejectionReason(AuditTextTruncation.truncate(
+                    errorMessage != null ? errorMessage.trim() : "Execution failed",
+                    REJECTION_REASON_MAX_LENGTH));
             ticket.setCompletedAt(dbNow);
             ticketRepository.save(ticket);
 
